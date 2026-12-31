@@ -1,0 +1,60 @@
+/*
+  own_certificate_test: signing in with this program's own certificate, over a real TLS
+  connection: the server asks for one, and refuses who has none.
+*/
+
+import http
+import pretend
+import time
+import vault
+
+let DATA = "tests/data"
+
+fn vault_that_asks() -> String! {
+  let l = pretend.listener()
+  let port = l.port
+  l.close_listener()
+  let handler = fn(r: http.Request) -> http.Response => who_is_it(r)
+  spawn http.serve_tls_clients(port, "{DATA}/server.pem", "{DATA}/server-key.pem", "{DATA}/ca.pem", handler, http.Immediate)
+  time.sleep(100)
+  "https://127.0.0.1:{port}"
+}
+
+// Vault takes the name out of the certificate, and gives that one a token.
+fn who_is_it(r: http.Request) -> http.Response {
+  if r.path != "/v1/auth/cert/login" {
+    return http.text('{"data":{"token":"' + (r.header("X-Vault-Token") ?? "") + '"}}')
+  }
+  match r.tls() {
+    some(t) -> match t.certificate {
+      some(c) -> http.text(pretend.auth("hvs.for-{c.subject}", 3600, true))
+      none -> pretend.error_answer(400, "no certificate")  // can't happen: the server asks for one
+    }
+    none -> pretend.error_answer(400, "no TLS")  // can't happen: it's only served so
+  }
+}
+
+type Seen {
+  token: String
+}
+
+fn test_the_certificate_signs_in() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let address = vault_that_asks()
+  var s = pretend.quick()
+  s.ca_file = "{DATA}/ca.pem"
+  s.certificate = "{DATA}/client.pem"
+  s.certificate_key = "{DATA}/client-key.pem"
+  s.revoke_on_close = false
+  let c = vault.client(address, vault.own_certificate("shop"), s)
+  let seen: Seen = c.read("secret-of/shop")
+  assert_eq(seen.token, "hvs.for-CN=shop")
+  c.close()
+
+  // Without one, the connection isn't even made.
+  s.certificate = ""
+  s.certificate_key = ""
+  let nobody = vault.client(address, vault.token("hvs.x"), s)
+  assert_eq(pretend.kind_of(pretend.failure(nobody.run("a"))), "Unavailable")
+}

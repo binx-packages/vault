@@ -1,0 +1,35 @@
+/*
+  parcel.bx: giving a secret to another program, and knowing whether somebody opened it on
+  the way.
+
+    binx run parcel.bx
+
+  It runs without a Vault: `small` is a pretend one.
+*/
+
+import small
+import vault
+
+type Secret {
+  #[Sensitive]
+  key: String
+}
+
+fn main() -> ! {
+  let client = vault.client(small.start(), vault.token("hvs.example"), vault.Settings())
+
+  // Vault keeps it for five minutes. Only the token travels.
+  let parcel = client.wrap(Secret("sirop d'érable"), 300)
+  print("good for {parcel.seconds} seconds")
+
+  // On the other side. The path says what it has to be: a parcel with something else in it
+  // isn't opened.
+  let secret: Secret = client.unwrap(parcel.token, "sys/wrapping/wrap")?.read()
+  print("got a key of {secret.key.len()} bytes")
+
+  // It opens once. Who comes second knows that somebody was first.
+  let _ = client.unwrap(parcel.token, "sys/wrapping/wrap") catch e {
+    print(vault.was_opened(e) ? "somebody opened it before" : e.message)
+    return
+  }
+}

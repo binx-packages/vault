@@ -1,0 +1,52 @@
+/*
+  shop.bx: the settings of a shop, kept in Vault: write them, read them into a type,
+  change one while somebody else might be changing them too.
+
+    binx run shop.bx
+
+  It runs without a Vault: `small` is a pretend one. With a real one, `vault.connect()`
+  takes VAULT_ADDR and VAULT_TOKEN.
+*/
+
+import jsonvalue
+import small
+import vault
+
+type Login {
+  user: String
+  #[Sensitive]
+  password: String
+  host: String = "db.montreal.example.qc.ca"
+}
+
+fn main() -> ! {
+  let client = vault.client(small.start(), vault.token("hvs.example"), vault.Settings())
+
+  // With a real one:
+  // let client = vault.connect()
+
+  let kv = client.kv("secret")
+  let first = kv.put("shop/db", Login("shop", "érable et cannelle"))
+  print("written: version {first.version}")
+
+  let login: Login = kv.read("shop/db")
+  print("{login.user} at {login.host}, password of {login.password.len()} bytes")
+  dump(login)
+
+  // A change that somebody else's change can't lose: it's done again when it has to be.
+  let second = kv.change("shop/db", fn(old) => old.with("host", jsonvalue.string("db.quebec.example.qc.ca")))
+  print("changed: version {second.version}")
+
+  // Only when it's still the version you read.
+  let _ = kv.put_if("shop/db", login, 1) catch Conflict(e) {
+    print(e.message)
+    second
+  }
+
+  // What isn't there is a NotFound, like everywhere in BinX.
+  let nothing: Login = kv.read("shop/laval") catch NotFound(e) {
+    print(e.message)
+    Login("nobody", "")
+  }
+  print(nothing.user)
+}

@@ -1,0 +1,276 @@
+/*
+  real_test: the package against a real Vault or OpenBao. Only when these are set:
+
+    VAULT_TEST_ADDR=http://127.0.0.1:8200 VAULT_TEST_TOKEN=... binx test interop
+
+  Use a server for tests (`vault server -dev`), and a token that may do everything. Each
+  test mounts engines with names of its own, and unmounts them when it ends well.
+*/
+
+import calls.client.{Client}
+import crypto
+import env
+import jsonvalue
+import time
+import vault
+
+type Login {
+  user: String
+  #[Sensitive]
+  password: String
+}
+
+// Runs it, when there's a server to ask.
+fn with_real(what: fn(Client) -> !) -> ! {
+  let address = env.get("VAULT_TEST_ADDR") ?? ""
+  if address == "" {
+    print("skipped: VAULT_TEST_ADDR isn't set")
+    return
+  }
+  let c = vault.client(address, vault.token(env.get("VAULT_TEST_TOKEN") ?? ""), vault.Settings())
+  what(c)?
+  c.close()
+}
+
+// A name that nothing else has.
+fn own(what: String) -> String {
+  "binx-{what}-{crypto.random_bytes(6).hex()}"
+}
+
+// The failure that has to come.
+fn failure[T](got: T!) -> Error {
+  match got {
+    ok(_) -> Failed("it worked")
+    err(e) -> e
+  }
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn login(password: String) -> Login {
+  Login("shop", password)
+}
+
+// ================================================================ the server
+
+fn test_the_server() -> ! {
+  with_real(server)
+}
+
+fn server(c: Client) -> ! {
+  let h = c.sys().health()
+  assert(h.initialized and not h.sealed)
+  assert(h.version != "")
+  assert(not c.sys().seal_status()?.sealed)
+  let _ = c.sys().leader()
+  assert(c.sys().mounts()?.has("sys/"))
+  assert(c.sys().auths()?.has("token/"))
+  assert_eq(c.sys().random(16, "")?.len(), 16)
+  assert(c.help("sys/mounts")? != "")
+  assert(c.tokens().myself()?.accessor != "")
+}
+
+// ================================================================ key/value
+
+fn test_secrets_with_versions() -> ! {
+  with_real(versions)
+}
+
+fn versions(c: Client) -> ! {
+  let mount = own("kv")
+  c.sys().mount_kv(mount, "for the tests of binx")
+  let kv = c.kv(mount)
+
+  // A new mount needs a moment until it knows versions.
+  time.sleep(2_000)
+  assert_eq(kv.create("a/db", login("one"))?.version, 1)
+  assert_eq(kind_of(failure(kv.create("a/db", login("again")))), "Conflict")
+  assert_eq(kv.put_if("a/db", login("two"), 1)?.version, 2)
+  assert_eq(kind_of(failure(kv.put_if("a/db", login("late"), 1))), "Conflict")
+  let read: Login = kv.read("a/db")
+  assert_eq(read.password, "two")
+  assert_eq(kv.get_version("a/db", 1)?.text("password")?, "one")
+
+  let third = kv.change("a/db", fn(old) => old.with("password", jsonvalue.string("three")))
+  assert_eq(third.version, 3)
+  assert_eq(kv.roll_back("a/db", 1)?.version, 4)
+  assert_eq(kv.get("a/db")?.text("password")?, "one")
+  assert_eq(kv.list("")?.join(","), "a/")
+  assert_eq(kv.list("a")?.join(","), "db")
+
+  kv.delete("a/db")
+  assert(vault.is_deleted(failure(kv.get("a/db"))))
+  kv.undelete("a/db", [4])
+  assert_eq(kv.get("a/db")?.version, 4)
+  kv.destroy("a/db", [1])
+  assert(vault.is_deleted(failure(kv.get_version("a/db", 1))))
+  assert_eq(kv.about("a/db")?.current_version, 4)
+  kv.set_rules("a/db", vault.KeyRules(max_versions: 5, custom_metadata: {"city": "Montréal"}))
+  assert_eq(kv.about("a/db")?.max_versions, 5)
+  kv.destroy_all("a/db")
+  assert_eq(kind_of(failure(kv.get("a/db"))), "NotFound")
+
+  // Names with everything that a path could trip over.
+  kv.put("crêpes & sirop 100%?#", login("odd"))
+  assert_eq(kv.get("crêpes & sirop 100%?#")?.text("password")?, "odd")
+  c.sys().unmount(mount)
+}
+
+// ================================================================ transit
+
+fn test_transit() -> ! {
+  with_real(transit)
+}
+
+fn transit(c: Client) -> ! {
+  let mount = own("transit")
+  c.sys().mount(mount, vault.TransitEngine, vault.NewMount(""))
+  let t = c.transit(mount)
+  let data = "sirop d'érable".to_bytes()
+
+  t.create_key("cards", vault.NewKey())
+  let hidden = t.encrypt("cards", data)
+  assert_eq(t.decrypt("cards", hidden)?.to_string_lossy(), "sirop d'érable")
+  t.rotate_key("cards")
+  assert(t.rewrap("cards", hidden)?.starts_with("vault:v2:"))
+  assert_eq(t.key("cards")?.latest_version, 2)
+
+  // One of them is wrong, and the others work.
+  let all = t.decrypt_all("cards", [hidden, "vault:v1:bm90aGluZw=="])
+  assert_eq(all.len(), 2)
+  assert_eq(all[0]?.len(), data.len())
+  assert(failure(all[1]).message != "it worked")
+
+  let hmac = t.hmac("cards", data, vault.Sha256)
+  assert(t.verify_hmac("cards", data, hmac, vault.Sha256)?)
+  let key = t.data_key("cards", 256, vault.Around())
+  assert_eq(t.open_data_key("cards", key.ciphertext, vault.Around())?.hex(), key.plaintext.hex())
+
+  t.create_key("letters", vault.NewKey(vault.Ed25519))
+  let signature = t.sign("letters", data)
+  assert(t.verify("letters", data, signature)?)
+  assert(not t.verify("letters", "something else".to_bytes(), signature)?)
+  assert_eq(t.random(32)?.len(), 32)
+  assert_eq(t.hash("a".to_bytes(), vault.Sha256)?.slice(0, 8), "ca978112")
+  c.sys().unmount(mount)
+}
+
+// ================================================================ certificates and codes
+
+fn test_certificates() -> ! {
+  with_real(certificates)
+}
+
+fn certificates(c: Client) -> ! {
+  let mount = own("pki")
+  c.sys().mount(mount, vault.PkiEngine, vault.NewMount(""))
+  let pki = c.pki(mount)
+  let root = pki.generate_root(vault.Internal, vault.NewAuthority("Montreal tests", ttl: "24h"))
+  assert(root.certificate.starts_with("-----BEGIN CERTIFICATE"))
+  pki.set_role("shop", vault.PkiRole(allowed_domains: ["example.qc.ca"], allow_subdomains: true, max_ttl: "1h"))
+  let one = pki.issue("shop", vault.CertificateRequest("shop.example.qc.ca"))
+  assert(one.private_key != "" and one.seconds_left() > 0)
+  assert(pki.revoke(one.serial_number)? > 0)
+  assert(pki.certificate(one.serial_number)?.is_revoked())
+  assert(pki.authority_pem()?.contains("BEGIN CERTIFICATE"))
+  c.sys().unmount(mount)
+}
+
+fn test_codes_and_keys() -> ! {
+  with_real(codes)
+}
+
+fn codes(c: Client) -> ! {
+  let mount = own("totp")
+  c.sys().mount(mount, vault.TotpEngine, vault.NewMount(""))
+  let totp = c.totp(mount)
+  let made = totp.create("ana", vault.NewTotpKey(generate: true, issuer: "Shop", account_name: "ana"))
+  assert(made.url.starts_with("otpauth://"))
+  assert(totp.check("ana", totp.code("ana")?)?)
+  c.sys().unmount(mount)
+
+  let signs = own("ssh")
+  c.sys().mount(signs, vault.SshEngine, vault.NewMount(""))
+  c.ssh(signs).create_authority()
+  assert(c.ssh(signs).authority_key()?.starts_with("ssh-"))
+  c.sys().unmount(signs)
+}
+
+// ================================================================ signing in
+
+fn test_signing_in() -> ! {
+  with_real(signing_in)
+}
+
+fn signing_in(c: Client) -> ! {
+  let address = env.get("VAULT_TEST_ADDR") ?? ""
+  let mount = own("approle")
+  let policy = own("policy")
+  c.sys().set_policy(policy, 'path "cubbyhole/*" { capabilities = ["read", "create"] }')
+  assert(c.sys().policy(policy)?.policy.contains("cubbyhole"))
+  c.sys().enable_auth(mount, vault.AppRoleAuth, vault.NewMount(""))
+  let auth = c.auth(vault.AppRoleAuth, mount)
+  auth.set_role("orders", vault.AppRoleRole(token_policies: [policy], token_ttl: "1h"))
+  let id = auth.role_id("orders")
+
+  // The secret id travels wrapped, and is opened once.
+  let parcel = auth.secret_id_wrapped("orders", vault.SecretIdRequest(), 60)
+  let how = vault.app_role_wrapped("orders", vault.text(id), vault.text(parcel.token)).at(mount)
+  let orders = vault.client(address, how, vault.Settings())
+  assert(orders.token()?.policies.contains(policy))
+  let late = vault.client(address, vault.app_role_wrapped("orders", vault.text(id), vault.text(parcel.token)).at(mount), vault.Settings())
+  assert(vault.was_opened(failure(late.token())))
+
+  // It may use its cubbyhole, and nothing else.
+  orders.cubbyhole().put("a", login("own"))
+  let read: Login = orders.cubbyhole().read("a")
+  assert_eq(read.password, "own")
+  assert_eq(kind_of(failure(orders.sys().mounts())), "Forbidden")
+  orders.close()
+
+  let people = own("userpass")
+  c.sys().enable_auth(people, vault.UserpassAuth, vault.NewMount(""))
+  c.auth(vault.UserpassAuth, people).create_user("ana", "tarte au sucre", vault.TokenRules(token_policies: [policy]))
+  let ana = vault.client(address, vault.userpass("ana", vault.text("tarte au sucre")).at(people), vault.Settings())
+  assert(ana.token()?.seconds > 0)
+  ana.close()
+  let wrong = vault.client(address, vault.userpass("ana", vault.text("poutine")).at(people), vault.Settings())
+  assert_eq(kind_of(failure(wrong.token())), "Unauthorized")
+
+  c.sys().disable_auth(people)
+  c.sys().disable_auth(mount)
+  c.sys().delete_policy(policy)
+}
+
+// ================================================================ tokens and parcels
+
+fn test_tokens_and_parcels() -> ! {
+  with_real(tokens)
+}
+
+fn tokens(c: Client) -> ! {
+  let made = c.tokens().create(vault.NewToken(policies: ["default"], ttl: "1h"))
+  assert(made.renewable)
+  assert_eq(c.tokens().look_up(made.token)?.accessor, made.accessor)
+  assert(c.tokens().renew(made.token, 60)?.seconds > 0)
+  c.tokens().revoke(made.token)
+
+  // The token of this client has ended: that's said, and not that it isn't allowed.
+  assert(vault.token_ended(failure(c.with_token(made.token)?.tokens().myself())))
+
+  let parcel = c.wrap(login("in a parcel"), 60)
+  assert_eq(c.look_at_wrapped(parcel.token)?.path, "sys/wrapping/wrap")
+  let opened: Login = c.unwrap(parcel.token, "sys/wrapping/wrap")?.read()
+  assert_eq(opened.password, "in a parcel")
+  assert(vault.was_opened(failure(c.unwrap(parcel.token, "sys/wrapping/wrap"))))
+}

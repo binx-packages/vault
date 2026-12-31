@@ -1,0 +1,25 @@
+/*
+  cards.bx: numbers that go encrypted into a database. The key never leaves Vault.
+
+    binx run cards.bx
+
+  It runs without a Vault: `small` is a pretend one, and hides nothing.
+*/
+
+import small
+import vault
+
+fn main() -> ! {
+  let client = vault.client(small.start(), vault.token("hvs.example"), vault.Settings())
+  let keys = client.transit("transit")
+
+  let hidden = keys.encrypt("cards", "4111 1111 1111 1111".to_bytes())
+  print(hidden)
+  print(keys.decrypt("cards", hidden)?.to_string_lossy())
+
+  // Many in one call, each with its own result.
+  let all = keys.encrypt_all("cards", ["un".to_bytes(), "deux".to_bytes(), "trois".to_bytes()])
+  for one in all {
+    print(one?)
+  }
+}

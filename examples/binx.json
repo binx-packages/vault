@@ -1,0 +1,14 @@
+{
+  "name": "vault_examples",
+  "dependencies": {
+    "vault": "..",
+    "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0"
+  },
+  "permissions": {
+    "vault": [
+      "network",
+      "files",
+      "environment"
+    ]
+  }
+}

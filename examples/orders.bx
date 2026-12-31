@@ -1,0 +1,29 @@
+/*
+  orders.bx: a program that signs in as itself (AppRole), and gets a password for its
+  database that nobody ever wrote down. Both are kept good while it runs.
+
+    binx run orders.bx
+
+  It runs without a Vault: `small` is a pretend one.
+*/
+
+import small
+import vault
+
+fn main() -> ! {
+  // In production the secret id comes from a file: vault.FromFile("/run/secrets/secret-id").
+  let sign_in = vault.app_role(vault.text("orders"), vault.text("a-secret-id"))
+  let client = vault.client(small.start(), sign_in, vault.Settings())
+
+  // Renewed in the background. A new password comes before the old one ends.
+  let login = client.database("database").keep("orders")
+  let now = login.credentials()
+  print("signing in to the database as {now.username}, for {now.seconds_left() > 3_000 ? "an hour" : "less"}")
+
+  // `credentials()` always gives one that's good: ask before each new connection.
+  print("again: {login.credentials()?.username}")
+
+  // The password ends here, not in an hour, and the token with it.
+  login.close()
+  client.close()
+}

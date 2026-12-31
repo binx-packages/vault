@@ -1,0 +1,154 @@
+/*
+  small: a pretend Vault for the examples, so that they run without a server. It knows a
+  few paths and keeps nothing safe: its "encryption" is base64. The programs beside it
+  don't change with a real one, except for the address.
+*/
+
+import http
+import json
+import jsonvalue
+import net
+import shared
+import url
+
+type Shelf {
+  kv: shared.Table[String, String]
+  versions: shared.Table[String, Int]
+  wrapped: shared.Table[String, String]
+  count: shared.Number
+}
+
+type Written {
+  version: Int
+}
+
+// Starts it, and gives its address.
+fn start() -> String {
+  let l = listener(26_900)
+  let s = Shelf(shared.table(), shared.table(), shared.table(), shared.number(0))
+  spawn http.serve_on(l, 0, fn(r) => answer(s, r), http.Immediate, http.start_plain)
+  "http://127.0.0.1:{l.port}"
+}
+
+// The first port that's free from this one on.
+private fn listener(port: Int) -> net.Listener {
+  match net.listen_on("127.0.0.1", port) {
+    ok(l) -> l
+    err(_) -> listener(port + 1)
+  }
+}
+
+private fn answer(s: Shelf, r: http.Request) -> http.Response {
+  let path = url.decode(r.path)
+  let body = jsonvalue.parse(r.body) catch _ { jsonvalue.empty_object() }
+  let given = body.get("data") ?? jsonvalue.empty_object()
+
+  if path.starts_with("/v1/auth/approle/login") {
+    return auth("hvs.montreal-{s.count.add(1)}")
+  }
+  if path.starts_with("/v1/secret/data/") {
+    return secret(s, r.method, path, body, given)
+  }
+  if path.starts_with("/v1/database/creds/") {
+    let n = s.count.add(1)
+    return lease('"username":"v-orders-' + "{n}" + '","password":"made-for-you"', "database/creds/orders/{n}")
+  }
+  if path == "/v1/sys/leases/renew" {
+    return lease("", "database/creds/orders/1")
+  }
+  if path.starts_with("/v1/transit/") {
+    return transit(path, body)
+  }
+  if path.starts_with("/v1/sys/wrapping/") {
+    return wrapping(s, path, r)
+  }
+  data("\{\}")
+}
+
+// ================================================================ the engines
+
+private fn secret(s: Shelf, method: String, path: String, body: jsonvalue.Value, given: jsonvalue.Value) -> http.Response {
+  let now = s.versions.get(path) ?? 0
+  if method == "GET" {
+    match s.kv.get(path) {
+      some(text) -> return data('{"data":' + text + ',"metadata":{"version":' + "{now}" + "\}\}")
+      none -> return problem(404, "")
+    }
+  }
+
+  // Check-and-set: only when nobody changed it in the meantime.
+  let options = body.get("options") ?? jsonvalue.empty_object()
+  match options.get("cas") {
+    some(v) -> {
+      if (v.as_int() ?? 0) != now {
+        return problem(400, "check-and-set parameter did not match the current version")
+      }
+    }
+    none -> {}
+  }
+  s.kv.put(path, given.encode())
+  s.versions.put(path, now + 1)
+  data(json.encode(Written(now + 1)))
+}
+
+private fn transit(path: String, body: jsonvalue.Value) -> http.Response {
+  let opens = path.contains("/decrypt/")
+  var out: List[String] = []
+  for one in (body.get("batch_input") ?? jsonvalue.empty_object()).items() {
+    out.push("\{{result(one, opens)}\}")
+  }
+  if out.len() > 0 {
+    return data('{"batch_results":[' + out.join(",") + "]\}")
+  }
+  data("\{{result(body, opens)}\}")
+}
+
+private fn result(one: jsonvalue.Value, opens: Bool) -> String {
+  let name = opens ? "ciphertext" : "plaintext"
+  let text = (one.get(name) ?? jsonvalue.empty_object()).as_string() ?? ""
+  if opens {
+    return '"plaintext":"' + text.replace("vault:v1:", "") + '"'
+  }
+  '"ciphertext":"vault:v1:' + text + '"'
+}
+
+private fn wrapping(s: Shelf, path: String, r: http.Request) -> http.Response {
+  if path.ends_with("/wrap") {
+    let token = "hvs.wrapped-{s.count.add(1)}"
+    s.wrapped.put(token, r.body)
+    return http.text('{"wrap_info":{"token":"' + token + '","ttl":300,"creation_path":"sys/wrapping/wrap"}}')
+  }
+
+  // Asking what it is doesn't open it.
+  let token = r.header("X-Vault-Token") ?? ""
+  let asked = jsonvalue.parse(r.body) catch _ { jsonvalue.empty_object() }
+  let named = (asked.get("token") ?? jsonvalue.empty_object()).as_string() ?? token
+  if path.ends_with("/lookup") and s.wrapped.has(named) {
+    return data('{"creation_path":"sys/wrapping/wrap","creation_ttl":300}')
+  }
+  match s.wrapped.get(token) {
+    some(text) -> {
+      let _ = s.wrapped.forget(token)
+      data(text)
+    }
+    none -> problem(400, "wrapping token is not valid or does not exist")
+  }
+}
+
+// ================================================================ answers
+
+private fn data(text: String) -> http.Response {
+  http.text('{"data":' + text + "\}")
+}
+
+private fn auth(token: String) -> http.Response {
+  http.text('{"auth":{"client_token":"' + token + '","policies":["orders"],"lease_duration":3600,"renewable":true}}')
+}
+
+private fn lease(fields: String, id: String) -> http.Response {
+  http.text('{"lease_id":"' + id + '","lease_duration":3600,"renewable":true,"data":{' + fields + "}\}")
+}
+
+private fn problem(status: Int, reason: String) -> http.Response {
+  http.text('{"errors":[' + (reason == "" ? "" : json.encode(reason)) + "]\}").status(status)
+}
