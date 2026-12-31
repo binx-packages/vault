@@ -361,3 +361,29 @@ fn grow(c: net.Conn) {
   let _ = c.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {data.len()}\r\n\r\n")
   let _ = c.write_bytes(data)
 }
+
+// A byte now and then, so that something always comes: the time is for the whole answer.
+fn drip(c: net.Conn) {
+  let _ = c.write("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n")
+  while true {
+    time.sleep(50)
+    if not c.write(" ") {
+      return
+    }
+  }
+}
+
+fn test_an_answer_that_drips() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let l = pretend.listener()
+  spawn l.serve(drip, net.Limits())
+  var settings = pretend.quick()
+  settings.timeout_ms = 500
+  settings.tries = 1
+  let c = vault.client("http://127.0.0.1:{l.port}", vault.token("t"), settings)
+  let began = time.now_ms()
+  let e = pretend.failure(c.at(vault.Get, "a")?.send())
+  assert_eq(pretend.kind_of(e), "Unavailable")
+  assert(time.now_ms() - began < 3_000)
+}
