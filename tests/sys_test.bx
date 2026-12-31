@@ -132,7 +132,7 @@ fn test_policies() -> ! {
   let other = sys.capabilities_of_token("hvs.other", "secret/data/a")
   assert(other[0] == vault.Deny)
   let odd = pretend.answers(fn(_s) => http.text('{"data":{"capabilities":["fly"]}}'))
-  pretend.assert_has(pretend.failure(odd.sys().capabilities("a")).message, "isn't known: fly")
+  pretend.assert_has(pretend.failure(odd.sys().capabilities("a")).message, "isn't known here")
 }
 
 fn test_audit() -> ! {

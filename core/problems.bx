@@ -48,7 +48,7 @@ fn of(what: String, r: http.Response, secrets: List[String]) -> Error {
     none -> {}
   }
   if r.code == 404 {
-    fields = with_deleted(r.body, fields)
+    fields = with_deleted(r.body, fields, secrets)
   }
 
   // The words are looked for in what Vault said, not in what the message became.
@@ -63,6 +63,19 @@ fn no_answer(what: String, e: Error, secrets: List[String]) -> Error {
   // It never left: nothing was done.
   if e.message.starts_with("could not connect to") or e.message.starts_with("can't connect to") {
     out.fields["not_done"] = "yes"
+  }
+  out
+}
+
+// The same failure without these secrets, in its message and in its fields.
+fn hide(e: Error, secrets: List[String]) -> Error {
+  // An address is written in small letters.
+  var all = secrets
+  all.append(secrets.map(fn(s) => s.lower()))
+  var out = e
+  out.message = clean(e.message, all)
+  for name, value in e.fields {
+    out.fields[name] = clean(value, all)
   }
   out
 }
@@ -163,7 +176,7 @@ private type DeletedAnswer {
 }
 
 // A deleted version of a secret is a 404 that still says what's known about it.
-private fn with_deleted(body: String, given: Map[String, String]) -> Map[String, String] {
+private fn with_deleted(body: String, given: Map[String, String], secrets: List[String]) -> Map[String, String] {
   let a: DeletedAnswer = json.decode(body) catch _ {
     return given
   }
@@ -171,7 +184,7 @@ private fn with_deleted(body: String, given: Map[String, String]) -> Map[String,
   let v = (a.data ?? DeletedData()).metadata ?? nothing
   var fields = given
   if (v.deletion_time ?? "") != "" {
-    fields["deleted"] = cut(v.deletion_time ?? "")
+    fields["deleted"] = cut(clean(v.deletion_time ?? "", secrets))
   }
   if v.destroyed ?? false {
     fields["destroyed"] = "true"

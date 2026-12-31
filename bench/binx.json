@@ -1,0 +1,13 @@
+{
+  "name": "vault_bench",
+  "dependencies": {
+    "vault": ".."
+  },
+  "permissions": {
+    "vault": [
+      "network",
+      "files",
+      "environment"
+    ]
+  }
+}

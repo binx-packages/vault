@@ -650,7 +650,7 @@ private fn capabilities_of(map: Map[String, List[String]], path: String) -> List
   for w in words {
     match Capability.from(w) {
       ok(c) -> out.push(c)
-      err(_) -> return Failed("vault: an ability that isn't known: {w}")
+      err(_) -> return Failed("vault: Vault says an ability that isn't known here")
     }
   }
   out

@@ -37,7 +37,7 @@ fn unwrap(client: Client, token: String, from: String) -> Answer! {
   let w = look(client, token)
   if addresses.without_slash(w.path) != addresses.without_slash(from) {
     return Forbidden(
-      "vault: this wrapped secret comes from {problems.cut(w.path)}, not from {from}: somebody may have changed it on the way",
+      "vault: this wrapped secret comes from {problems.cut(problems.clean(w.path, [token]))}, not from {from}: somebody may have changed it on the way",
       { "wrapped": "changed" }
     )
   }

@@ -1,0 +1,13 @@
+[package]
+name = "vaultbench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+vaultrs = "0.7"
+
+[profile.release]
+lto = "thin"

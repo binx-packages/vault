@@ -172,6 +172,13 @@ type Request {
     answer.read_whole(self.raw()?.body)
   }
 
+  // A text of the answer without what was sent: for the reasons that some answers have
+  // for each of many things.
+  fn without_secrets(self, text: String) -> String! {
+    let who = self.client.headers("")
+    problems.cut(problems.clean(text, self.hidden(who)))
+  }
+
   // The answer as it came: a certificate, a public key.
   fn raw_text(self) -> String! {
     self.raw()?.body
@@ -315,7 +322,9 @@ type Request {
       if c.redirects == 0 or to == "" {
         return Unavailable("vault: {self.path}: the server sent a redirect, which wasn't followed", {"status": "{r.code}"})
       }
-      at = addresses.follow(at, to, c.redirect_to, c.plain_http)
+      at = addresses.follow(at, to, c.redirect_to, c.plain_http) catch e {
+        return problems.hide(e, self.hidden(who))
+      }
     }
     Unavailable("vault: {self.path}: more than {c.redirects} redirects")
   }
@@ -343,6 +352,7 @@ type Request {
     var out = self.secrets
     out.push(headers[client.TOKEN] ?? "")
     out.append(self.client.secrets())
+    out.append(self.extra.values())
     if self.open or self.body.len() == 0 {
       return out
     }

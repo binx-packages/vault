@@ -1,0 +1,99 @@
+/*
+  speed.bx: the same work as bench/go and bench/rust. Each line is
+  what|who|microseconds each|an answer to compare. See run.sh.
+*/
+
+import env
+import time
+import vault
+
+type Login {
+  user: String
+  #[Sensitive]
+  password: String
+  host: String
+  port: Int
+}
+
+fn report(what: String, started: Int, count: Int, answer: Int) {
+  let us = (time.now_ns() - started).to_float() / count.to_float() / 1000.0
+  print("{what}|vault|{us.fixed(4)}|{answer}")
+}
+
+fn port_of(kv: vault.Kv) -> Int! {
+  let l: Login = kv.read("shop/db")
+  l.port
+}
+
+fn some_reads(kv: vault.Kv, count: Int, done: Channel[Int]) {
+  var n = 0
+  for _ in 0..count {
+    n += port_of(kv) catch _ { 0 }
+  }
+  done.send(n)
+}
+
+fn main() -> ! {
+  let address = "http://127.0.0.1:{env.get("BENCH_PORT") ?? ""}"
+  let client = vault.client(address, vault.token("hvs.bench"), vault.Settings())
+  let kv = client.kv("secret")
+  let _ = port_of(kv)
+
+  var at = time.now_ns()
+  var n = 0
+  for _ in 0..10_000 {
+    n += port_of(kv)?
+  }
+  report("read a secret into a type", at, 10_000, n)
+
+  let login = Login("shop", "correct horse battery staple", "db.example.qc.ca", 5432)
+  at = time.now_ns()
+  n = 0
+  for _ in 0..10_000 {
+    n += kv.put("shop/db", login)?.version
+  }
+  report("write a secret", at, 10_000, n)
+
+  at = time.now_ns()
+  n = 0
+  for _ in 0..10_000 {
+    let l: Login = kv.read("gone") catch NotFound {
+      n += 1
+      continue
+    }
+    n += l.port
+  }
+  report("a secret that isn't there", at, 10_000, n)
+
+  let done: Channel[Int] = channel(32)
+  at = time.now_ns()
+  for _ in 0..32 {
+    spawn some_reads(kv, 2_000, done)
+  }
+  n = 0
+  for _ in 0..32 {
+    n += done.receive() ?? 0
+  }
+  report("read a secret, 32 at a time", at, 64_000, n)
+
+  at = time.now_ns()
+  n = 0
+  for _ in 0..500 {
+    n += kv.list("menus")?.len()
+  }
+  report("a list of 1,000 names", at, 500, n)
+
+  let keys = client.transit("transit")
+  var cards: List[Bytes] = []
+  for i in 0..1_000 {
+    cards.push("4111 1111 1111 {"{i}".pad_left(4, "0")} and what goes with it".to_bytes())
+  }
+  at = time.now_ns()
+  n = 0
+  for _ in 0..200 {
+    for c in keys.encrypt_all("cards", cards)? {
+      n += c?.len()
+    }
+  }
+  report("encrypt 1,000 texts in one call", at, 200, n)
+}

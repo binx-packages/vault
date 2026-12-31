@@ -122,6 +122,36 @@ fn test_a_proxy_that_repeats_the_token() -> ! {
   assert_hidden(pretend.failure(away.at(vault.Get, "a")?.send()), [pretend.TOKEN])
 }
 
+// The reason for one of many, the place of a redirect, the date of a deletion.
+fn test_secrets_repeated_in_other_places() -> ! {
+  let many = pretend.answers(fn(s) => http.text(json.encode(Many(Results([One("no: {s.body} {pretend.header(s, "X-Vault-Token")}")])))))
+  let all = many.transit("transit").decrypt_all("k", [PASSWORD])
+  assert_hidden(pretend.failure(all[0]), [PASSWORD, pretend.TOKEN])
+
+  let away = pretend.answers(fn(s) => http.text("").status(307).with_header("Location", "https://{pretend.header(s, "X-Vault-Token")}.evil.example/"))
+  assert_hidden(pretend.failure(away.at(vault.Get, "a")?.send()), [pretend.TOKEN, pretend.TOKEN.lower()])
+
+  let gone = pretend.answers(fn(s) => http.text('{"data":{"metadata":{"deletion_time":"' + pretend.header(s, "X-Vault-Token") + '"}}}').status(404))
+  assert_hidden(pretend.failure(gone.kv("secret").get("a")), [pretend.TOKEN])
+
+  let from = pretend.answers(fn(_s) => http.text('{"data":{"creation_path":"' + WRAPPING + '","creation_ttl":60}}'))
+  assert_hidden(pretend.failure(from.unwrap(WRAPPING, "a")), [WRAPPING])
+  let own = pretend.answers(mirror)
+  assert_hidden(pretend.failure(own.at(vault.Get, "a")?.header("X-Own", PASSWORD).send()), [PASSWORD])
+}
+
+type One {
+  error: String
+}
+
+type Results {
+  batch_results: List[One]
+}
+
+type Many {
+  data: Results
+}
+
 // ================================================================ printed values
 
 fn assert_unseen(text: String) {
