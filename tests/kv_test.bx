@@ -1,0 +1,198 @@
+// Key/value secrets, with versions and without, and the cubbyhole.
+
+import http
+import jsonvalue
+import shared
+import tests.pretend
+import vault
+
+type Login {
+  user: String
+  #[Sensitive]
+  password: String
+}
+
+let READ = '{"data":{"data":{"user":"cafe","password":"p3","n":1},"metadata":{"version":3,"created_time":"2026-12-01T10:00:00.123456789Z","deletion_time":"","destroyed":false,"custom_metadata":{"team":"orders"}}}}'
+let WRITTEN = '{"data":{"version":4,"created_time":"2026-12-01T10:00:00Z","deletion_time":"","destroyed":false,"custom_metadata":null}}'
+
+fn test_reading() -> ! {
+  let c = pretend.knows({"GET secret/data/shop/db": READ, "GET secret/subkeys/shop/db": '{"data":{"subkeys":{"user":null}}}'})
+  let kv = c.kv("secret")
+  let s = kv.get("shop/db")
+  assert_eq(s.version, 3)
+  assert_eq(s.text("user")?, "cafe")
+  assert_eq(s.names(), ["user", "password", "n"])
+  assert_eq((s.about.custom_metadata ?? {})["team"] ?? "", "orders")
+  let l: Login = s.read()
+  assert_eq(l.password, "p3")
+  let odd: Map[String, Int]! = s.read()
+  pretend.assert_has(pretend.failure(odd).message, "isn't what was expected")
+  let direct: Login = kv.read("shop/db")
+  assert_eq(direct.user, "cafe")
+  let _ = kv.get_version("shop/db", 2)
+  assert_eq(pretend.last(), "GET secret/data/shop/db?version=2")
+  assert_eq(kv.names_in("shop/db", 2)?.keys(), ["user"])
+  assert_eq(pretend.last(), "GET secret/subkeys/shop/db?depth=2")
+}
+
+fn test_a_version_that_is_gone() -> ! {
+  let c = pretend.knows({
+    "GET secret/data/a": '404 {"data":{"data":null,"metadata":{"version":2,"deletion_time":"2026-12-01T10:00:00Z","destroyed":false}}}',
+    "GET secret/data/b": '{"data":{"metadata":{"version":"odd"}}}',
+    "GET secret/data/c": '{"data":{"data":{"x":"y"}}}'
+  })
+  let e = pretend.failure(c.kv("secret").get("a"))
+  assert(vault.is_deleted(e))
+  assert_eq(pretend.kind_of(pretend.failure(c.kv("secret").get("b"))), "NotFound")
+  assert_eq(c.kv("secret").get("c")?.version, 0)
+}
+
+fn test_writing() -> ! {
+  let c = pretend.knows({"POST kv/team/data/shop/db": WRITTEN, "PATCH kv/team/data/shop/db": WRITTEN})
+  let kv = c.kv("kv/team")
+  let login = Login("cafe", "p4")
+  assert_eq(kv.put("shop/db", login)?.version, 4)
+  assert_eq(pretend.last(), 'POST kv/team/data/shop/db {"data":{"user":"cafe","password":"p4"}}')
+  let _ = kv.put_if("shop/db", login, 3)
+  assert_eq(pretend.last(), 'POST kv/team/data/shop/db {"data":{"user":"cafe","password":"p4"},"options":{"cas":3}}')
+  let _ = kv.create("shop/db", login)
+  pretend.assert_has(pretend.last(), '"cas":0')
+  let _ = kv.patch("shop/db", {"password": "p5"})
+  assert_eq(pretend.last(), 'PATCH kv/team/data/shop/db {"data":{"password":"p5"}}')
+  assert_eq(pretend.last_header("Content-Type"), "application/merge-patch+json")
+  let _ = kv.patch_if("shop/db", {"password": "p5"}, 4)
+  pretend.assert_has(pretend.last(), '"cas":4')
+}
+
+let MISMATCH = "check-and-set parameter did not match the current version"
+
+fn test_somebody_was_faster() -> ! {
+  let c = pretend.answers(fn(_s) => pretend.error_answer(400, MISMATCH))
+  let e = pretend.failure(c.kv("secret").put_if("a", Login("a", "b"), 1))
+  assert_eq(pretend.kind_of(e), "Conflict")
+
+  // It isn't tried again: whoever reads has to look at the newer one first.
+  assert_eq(http.sent().len(), 1)
+}
+
+// A little store, whose first writes meet somebody faster.
+fn contested(version: shared.Number, faster: Int, s: http.Sent) -> http.Response! {
+  if s.method == "GET" {
+    return http.text('{"data":{"data":{"n":' + "{version.get()}" + '},"metadata":{"version":' + "{version.get()}" + "}\}\}")
+  }
+  let now = version.get()
+  if now < faster {
+    let _ = version.add(1)
+  }
+  if now < faster or not s.body.contains('"cas":' + "{now}\}") {
+    return pretend.error_answer(400, MISMATCH)
+  }
+  http.text(WRITTEN)
+}
+
+fn test_reading_and_writing_together() -> ! {
+  let version = shared.number(1)
+  let c = pretend.answers(fn(s) => contested(version, 3, s))
+  let v = c.kv("secret").change("shop/db", fn(d) => d.with("password", jsonvalue.string("new")))
+  assert_eq(v.version, 4)
+  assert_eq(pretend.last(), 'POST secret/data/shop/db {"options":{"cas":3},"data":{"n":3,"password":"new"}}')
+  assert_eq(http.sent().len(), 6)
+
+  let never = shared.number(1)
+  let c2 = pretend.answers(fn(s) => contested(never, 1_000, s))
+  let e = pretend.failure(c2.kv("secret").change("shop/db", fn(d) => d))
+  assert_eq(pretend.kind_of(e), "Conflict")
+  assert_eq(http.sent().len(), 20)
+
+  // What `edit` says stops it.
+  let c3 = pretend.answers(fn(s) => contested(version, 0, s))
+  let stop = pretend.failure(c3.kv("secret").change("shop/db", fn(_d) -> jsonvalue.Value! { Invalid("not this one") }))
+  assert_eq(stop.message, "not this one")
+}
+
+fn test_going_back() -> ! {
+  let c = pretend.knows({
+    "GET secret/metadata/a": '{"data":{"current_version":5,"versions":{}}}',
+    "GET secret/data/a?version=2": READ,
+    "POST secret/data/a": WRITTEN
+  })
+  assert_eq(c.kv("secret").roll_back("a", 2)?.version, 4)
+  pretend.assert_has(pretend.last(), '{"options":{"cas":5},"data":{"user":"cafe"')
+}
+
+fn test_deleting() -> ! {
+  let c = pretend.answers(fn(_s) => http.text("").status(204))
+  let kv = c.kv("secret")
+  kv.delete("a")
+  assert_eq(pretend.last(), "DELETE secret/data/a")
+  kv.delete_versions("a", [1, 2])
+  assert_eq(pretend.last(), 'POST secret/delete/a {"versions":[1,2]}')
+  kv.undelete("a", [2])
+  assert_eq(pretend.last(), 'POST secret/undelete/a {"versions":[2]}')
+  kv.destroy("a", [1])
+  assert_eq(pretend.last(), 'POST secret/destroy/a {"versions":[1]}')
+  kv.destroy_all("a")
+  assert_eq(pretend.last(), "DELETE secret/metadata/a")
+  assert_eq(pretend.kind_of(pretend.stopped(kv.destroy("a", []))), "Invalid")
+}
+
+fn test_what_is_known() -> ! {
+  let c = pretend.answers(fn(s) => s.method != "GET" ? http.text("").status(204) : http.text(s.url.ends_with("/config") ? '{"data":{"max_versions":7,"cas_required":true,"delete_version_after":"0s"}}' : '{"data":{"current_version":2,"oldest_version":1,"max_versions":0,"custom_metadata":null,"versions":{"2":{"deletion_time":"","destroyed":false},"1":{"deletion_time":"2020-01-01T00:00:00Z","destroyed":false}}}}'))
+  let kv = c.kv("secret")
+  let k = kv.about("a")
+  assert_eq(k.current_version, 2)
+  let all = k.all()
+  assert_eq(all.map(fn(v) => v.version), [1, 2])
+  assert(all[0].is_deleted())
+  assert(not all[1].is_deleted())
+  assert(not vault.Version(deletion_time: "2200-01-01T00:00:00Z").is_deleted())
+  assert(vault.Version(deletion_time: "odd").is_deleted())
+  assert(vault.Version(destroyed: true).is_deleted())
+
+  kv.set_rules("a", vault.KeyRules(max_versions: 5, custom_metadata: {"team": "orders"}))
+  assert_eq(pretend.last(), 'POST secret/metadata/a {"max_versions":5,"custom_metadata":{"team":"orders"}}')
+  kv.patch_rules("a", vault.KeyRules(cas_required: true))
+  assert_eq(pretend.last(), 'PATCH secret/metadata/a {"cas_required":true}')
+  assert_eq(pretend.last_header("content-type"), "application/merge-patch+json")
+  assert_eq(kv.rules()?.max_versions ?? 0, 7)
+  kv.set_mount_rules(vault.KeyRules(delete_version_after: "720h"))
+  assert_eq(pretend.last(), 'POST secret/config {"delete_version_after":"720h"}')
+}
+
+fn test_lists() -> ! {
+  let c = pretend.answers(fn(_s) => http.text('{"data":{"keys":["db","mail/"]}}'))
+  let kv = c.kv("secret")
+  for folder in ["", "/"] {
+    assert_eq(kv.list(folder)?, ["db", "mail/"])
+    assert_eq(pretend.last(), "GET secret/metadata?list=true")
+  }
+  let _ = kv.list("shop/")
+  assert_eq(pretend.last(), "GET secret/metadata/shop?list=true")
+  assert_eq(pretend.kind_of(pretend.failure(kv.list("../x"))), "Invalid")
+}
+
+fn test_without_versions() -> ! {
+  let c = pretend.answers(fn(s) => s.method == "GET" ? http.text(s.url.contains("list=") ? '{"data":{"keys":["a"]}}' : '{"data":{"user":"cafe","password":"p"}}') : http.text("").status(204))
+  let kv = c.kv1("kv")
+  assert_eq(kv.get("a/b")?.text("user")?, "cafe")
+  let l: Login = kv.read("a/b")
+  assert_eq(l.password, "p")
+  kv.put("a/b", l)
+  assert_eq(pretend.last(), 'POST kv/a/b {"user":"cafe","password":"p"}')
+  kv.delete("a/b")
+  assert_eq(pretend.last(), "DELETE kv/a/b")
+  assert_eq(kv.list("")?, ["a"])
+  assert_eq(pretend.last(), "GET kv?list=true")
+  assert_eq(kv.list("a")?, ["a"])
+
+  let own = c.cubbyhole()
+  assert_eq(own.get("a")?.text("user")?, "cafe")
+  let again: Login = own.read("a")
+  own.put("a", again)
+  assert_eq(pretend.last(), 'POST cubbyhole/a {"user":"cafe","password":"p"}')
+  own.delete("a")
+  assert_eq(own.list("/")?, ["a"])
+  assert_eq(pretend.last(), "GET cubbyhole?list=true")
+  let _ = own.list("b")
+  assert_eq(pretend.last(), "GET cubbyhole/b?list=true")
+}

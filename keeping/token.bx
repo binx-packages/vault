@@ -28,6 +28,10 @@ type TokenLife implements Life {
     let a = ask.json({"increment": self.door.settings.renew_seconds}).send()
     match a.auth {
       some(new) -> {
+        if new.seconds == 0 {
+          return Failed("vault: this token has no more time")
+        }
+
         // Vault says again what the token may do, not always who it is.
         var auth = new
         auth.token = held_now.id

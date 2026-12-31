@@ -1,0 +1,261 @@
+// Passwords for databases that stay good, and what happens to them when their token ends.
+
+import http
+import shared
+import tests.pretend
+import time
+import vault
+
+fn login(n: Int, seconds: Int, renewable: Bool) -> http.Response {
+  let lease = '{"lease_id":"database/creds/orders/' + "{n}" + '","lease_duration":' + "{seconds}" + ',"renewable":' + "{renewable}"
+  http.text(lease + ',"data":{"username":"v-' + "{n}" + '","password":"pw-' + "{n}" + "\"}\}")
+}
+
+fn renewed(seconds: Int) -> http.Response {
+  http.text('{"lease_id":"x","lease_duration":' + "{seconds}" + ',"renewable":true}')
+}
+
+fn test_one_password() -> ! {
+  let c = pretend.answers(fn(_s) => login(1, 60, true))
+  let u = c.database("database").creds("orders")
+  assert_eq(u.username, "v-1")
+  assert_eq(u.password, "pw-1")
+  assert(u.renewable)
+  assert(u.seconds_left() > 58)
+  assert(not u.ended())
+  assert_eq(pretend.last(), "GET database/creds/orders")
+
+  let empty = pretend.answers(fn(_s) => http.text('{"data":{"token":"x"}}'))
+  pretend.assert_has(pretend.failure(empty.database("database").creds("orders")).message, "no password")
+}
+
+// Renews until the longest life comes closer; then a new one, and the old one is told.
+fn test_kept_good() -> ! {
+  let made = shared.number(0)
+  let renewals = shared.number(0)
+  let told: Channel[String] = channel(10)
+  let c = pretend.answers(fn(s) => answer(s, made, renewals))
+  let k = c.database("database").keep_and_tell("orders", fn(u) { told.send(u.username) })
+  assert_eq(k.credentials()?.password, "pw-1")
+  time.sleep(850)
+
+  // Renewed: the same password, for longer.
+  assert_eq(k.credentials()?.password, "pw-1")
+  assert_eq(renewals.get(), 1)
+  assert((k.answer()?.seconds_left() ?? 0) >= 1)
+  time.sleep(2_600)
+  assert_eq(k.credentials()?.password, "pw-2")
+  assert_eq(told.receive_within(500).value() ?? "", "v-2")
+  let text: Map[String, String] = k.read()
+  assert_eq(text["username"] ?? "", "v-2")
+
+  k.close()
+  assert_eq(pretend.last(), 'POST sys/leases/revoke {"lease_id":"database/creds/orders/2","sync":false}')
+  assert_eq(pretend.kind_of(pretend.failure(k.credentials())), "Unavailable")
+}
+
+// The second renewal gives a quarter: the end is near.
+fn answer(s: http.Sent, made: shared.Number, renewals: shared.Number) -> http.Response! {
+  if s.url.ends_with("/renew") {
+    return renewals.add(1) == 1 ? renewed(3) : renewed(0)
+  }
+  if s.url.ends_with("/revoke") {
+    return http.text("").status(204)
+  }
+  let n = made.add(1)
+  login(n, n == 1 ? 1 : 3600, true)
+}
+
+fn test_a_role_that_is_not_there() -> ! {
+  let c = pretend.answers(fn(_s) => pretend.error_answer(400, "unknown role: orders"))
+  let e = pretend.failure(c.database("database").keep("orders"))
+  pretend.assert_has(e.message, "unknown role")
+
+  let empty = pretend.answers(fn(_s) => http.text('{"data":{"password":"x"}}'))
+  pretend.assert_has(pretend.failure(empty.database("database").keep("orders")).message, "no lease")
+  let odd = pretend.answers(fn(_s) => http.text('{"data":{"password":7}}'))
+  pretend.assert_has(pretend.failure(odd.database("database").keep("orders")).message, "no lease")
+}
+
+// Vault is away until the password has ended: it's never given after that.
+fn test_never_one_that_has_ended() -> ! {
+  let away = shared.number(0)
+  let c = pretend.answers(fn(_s) => away.get() == 1 ? pretend.error_answer(500, "away") : login(1, 1, true))
+  let k = c.database("database").keep("orders")
+  assert_eq(k.credentials()?.password, "pw-1")
+  away.set(1)
+  time.sleep(900)
+  assert_eq(k.credentials()?.password, "pw-1")
+  time.sleep(200)
+  let e = pretend.failure(k.credentials())
+  assert_eq(pretend.kind_of(e), "Unavailable")
+  away.set(0)
+  time.sleep(50)
+  assert_eq(k.credentials()?.password, "pw-1")
+  k.close()
+}
+
+// Somebody took it back, and the database says no: another one.
+fn test_one_that_was_taken_back() -> ! {
+  let made = shared.number(0)
+  let c = pretend.answers(fn(_s) => login(made.add(1), 3600, true))
+  let k = c.database("database").keep("orders")
+  let first = k.answer()
+  assert_eq(k.renew_now(first)?.text("password")?, "pw-2")
+
+  // Two processes that were refused at once get the same new one.
+  assert_eq(k.renew_now(first)?.text("password")?, "pw-2")
+  assert_eq(made.get(), 2)
+}
+
+// A password that Vault changes now and then has no lease, and says until when.
+fn test_a_static_role() -> ! {
+  let made = shared.number(0)
+  let c = pretend.answers(fn(_s) => http.text('{"data":{"username":"shop","password":"s-' + "{made.add(1)}" + '","ttl":1}}'))
+  let db = c.database("database")
+  let u = db.static_creds("orders")
+  assert_eq(u.password, "s-1")
+  assert(u.seconds_left() <= 1)
+  let k = db.keep_static("orders")
+  assert_eq(k.credentials()?.password, "s-2")
+  time.sleep(850)
+  assert_eq(k.credentials()?.password, "s-3")
+  assert_eq(k.renew_now(k.answer()?)?.text("password")?, "s-4")
+  k.close()
+
+  // There's no lease to give back.
+  assert_eq(pretend.lines().filter(fn(l) => l.contains("revoke")).len(), 0)
+
+  let soon = pretend.answers(fn(_s) => http.text('{"data":{"username":"shop","password":"s","ttl":0}}'))
+  let k2 = soon.database("database").keep_static("orders")
+  assert_eq(k2.credentials()?.password, "s")
+  k2.close()
+}
+
+type Counting implements vault.SignIn {
+  count: shared.Number
+
+  fn sign_in(self, _door: vault.Client) -> vault.Auth! {
+    vault.Auth("t{self.count.add(1)}", seconds: 3600, renewable: true)
+  }
+}
+
+// A lease ends with the token that asked for it: the new token's password comes at once.
+fn test_a_new_token_is_a_new_password() -> ! {
+  let _ = pretend.clean()
+  let count = shared.number(0)
+  let made = shared.number(0)
+  http.fake_with(fn(s) => by_token(s, made))
+  let c = vault.client(pretend.ADDRESS, Counting(count), pretend.quick())
+  let k = c.database("database").keep("orders")
+  assert_eq(k.credentials()?.password, "pw-1")
+
+  // Its token is revoked: the next call signs in again.
+  let _ = c.run("gone")
+  time.sleep(100)
+  assert_eq(k.credentials()?.password, "pw-2")
+  k.close()
+  let _ = c.run("other")
+  c.close()
+}
+
+fn by_token(s: http.Sent, made: shared.Number) -> http.Response! {
+  if s.url.ends_with("/gone") and pretend.header(s, "X-Vault-Token") == "t1" {
+    return pretend.error_answer(403, "invalid token")
+  }
+  s.url.contains("/creds/") ? login(made.add(1), 3600, true) : http.text(pretend.EMPTY)
+}
+
+// Closing the client ends what was kept with it.
+fn test_closing_the_client() -> ! {
+  let _ = pretend.clean()
+  let made = shared.number(0)
+  http.fake_with(fn(s) => by_token(s, made))
+  let c = vault.client(pretend.ADDRESS, Counting(shared.number(0)), pretend.quick())
+  let k = c.database("database").keep("orders")
+  c.close()
+  time.sleep(50)
+  assert_eq(pretend.kind_of(pretend.failure(k.credentials())), "Unavailable")
+  k.close()
+}
+
+fn test_leases_by_hand() -> ! {
+  let c = pretend.answers(fn(s) => s.url.ends_with("/lookup") ? http.text('{"data":{"id":"a/1","issue_time":"x","expire_time":"y","renewable":true,"ttl":50}}') : s.url.contains("list=") ? http.text('{"data":{"keys":["1"]}}') : renewed(60))
+  let l = c.leases()
+  assert_eq(l.look_up("a/1")?.ttl, 50)
+  assert_eq(l.renew("a/1", 60)?.lease_seconds, 60)
+  assert_eq(pretend.last(), 'POST sys/leases/renew {"lease_id":"a/1","increment":60}')
+  l.revoke_now("a/1")
+  assert_eq(pretend.last(), 'POST sys/leases/revoke {"lease_id":"a/1","sync":true}')
+  l.revoke_all("database/creds/orders")
+  assert_eq(pretend.last(), "POST sys/leases/revoke-prefix/database/creds/orders")
+  l.forget_all("database/creds/orders/")
+  assert_eq(pretend.last(), "POST sys/leases/revoke-force/database/creds/orders")
+  assert_eq(l.list("database/creds/orders")?, ["1"])
+  l.tidy()
+  assert_eq(pretend.last(), "POST sys/leases/tidy")
+}
+
+fn test_running_databases() -> ! {
+  let c = pretend.answers(fn(s) => s.method == "GET" ? http.text(s.url.contains("list=") ? '{"data":{"keys":["orders"]}}' : '{"data":{"db_name":"shop","username":"u","default_ttl":3600,"plugin_name":"p"}}') : http.text("").status(204))
+  let db = c.database("database")
+  let r = vault.DatabaseRole("shop", creation_statements: ["CREATE ROLE"], default_ttl: 3600)
+  db.set_role("orders", r)
+  assert_eq(pretend.last(), 'POST database/roles/orders {"db_name":"shop","creation_statements":["CREATE ROLE"],"default_ttl":3600}')
+  assert_eq(db.role("orders")?.default_ttl ?? 0, 3600)
+  assert_eq(db.roles()?, ["orders"])
+  db.delete_role("orders")
+  assert_eq(pretend.last(), "DELETE database/roles/orders")
+  db.set_static_role("app", vault.StaticRole("shop", "app", rotation_period: 86400))
+  assert_eq(pretend.last(), 'POST database/static-roles/app {"db_name":"shop","username":"app","rotation_period":86400}')
+  assert_eq(db.static_role("app")?.username, "u")
+  assert_eq(db.static_roles()?, ["orders"])
+  db.delete_static_role("app")
+  db.rotate_role("app")
+  assert_eq(pretend.last(), "POST database/rotate-role/app")
+
+  db.set_connection("shop", vault.Connection("postgresql-database-plugin", username: "root", password: "pw"))
+  assert_eq(pretend.last(), 'POST database/config/shop {"plugin_name":"postgresql-database-plugin","username":"root","password":"pw"}')
+  let known: vault.Connection = db.connection("shop")
+  assert_eq(known.plugin_name, "p")
+  assert_eq(db.connections()?, ["orders"])
+  db.delete_connection("shop")
+  db.reset("shop")
+  assert_eq(pretend.last(), "POST database/reset/shop")
+  db.reload("postgresql-database-plugin")
+  assert_eq(pretend.last(), "POST database/reload/postgresql-database-plugin")
+  db.rotate_root("shop")
+  assert_eq(pretend.last(), "POST database/rotate-root/shop")
+}
+
+fn test_amazon_keys() -> ! {
+  let lease = '{"lease_id":"aws/creds/shop/1","lease_duration":60,"renewable":true,"data":{"access_key":"AKIAEXAMPLE","secret_key":"s","security_token":null}}'
+  let c = pretend.answers(fn(s) => s.method != "GET" ? http.text("").status(204) : s.url.contains("/sts/") ? http.text('{"data":{"access_key":"ASIAEXAMPLE","secret_key":"s","security_token":"t","ttl":900}}') : s.url.contains("list=") ? http.text('{"data":{"keys":["shop"]}}') : s.url.contains("/roles/") ? http.text('{"data":{"credential_type":"iam_user"}}') : http.text(lease))
+  let aws = c.amazon("aws")
+  let k = aws.creds("shop")
+  assert_eq(k.access_key, "AKIAEXAMPLE")
+  assert_eq(k.security_token, "")
+  assert(k.seconds_left() > 58)
+  let sts = aws.sts("shop", "15m")
+  assert_eq(pretend.last(), "GET aws/sts/shop?ttl=15m")
+  assert_eq(sts.security_token, "t")
+  assert(sts.seconds_left() > 890)
+  let _ = aws.sts("shop", "")
+  let kept = aws.keep("shop")
+  assert_eq(kept.answer()?.text("access_key")?, "AKIAEXAMPLE")
+  pretend.assert_has(pretend.failure(kept.credentials()).message, "no password")
+  kept.close()
+  aws.set_role("shop", vault.AmazonRole("iam_user", policy_arns: ["arn:aws:iam::aws:policy/ReadOnlyAccess"]))
+  pretend.assert_has(pretend.last(), 'POST aws/roles/shop {"credential_type":"iam_user","policy_arns":[')
+  assert_eq(aws.role("shop")?.credential_type, "iam_user")
+  assert_eq(aws.roles()?, ["shop"])
+  aws.delete_role("shop")
+  aws.set_root(vault.AmazonRoot("AKIAEXAMPLE", "s"))
+  assert_eq(pretend.last(), 'POST aws/config/root {"access_key":"AKIAEXAMPLE","secret_key":"s","region":"ca-central-1","max_retries":-1}')
+  aws.rotate_root()
+  assert_eq(pretend.last(), "POST aws/config/rotate-root")
+  aws.set_lease("1h", "24h")
+  assert_eq(pretend.last(), 'POST aws/config/lease {"lease":"1h","lease_max":"24h"}')
+  let odd = pretend.answers(fn(_s) => http.text(pretend.EMPTY))
+  assert_eq(pretend.kind_of(pretend.failure(odd.amazon("aws").creds("shop"))), "Invalid")
+}

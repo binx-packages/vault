@@ -1,0 +1,231 @@
+// Certificates, SSH, second factors, and who people are.
+
+import http
+import tests.pretend
+import vault
+
+let DONE = "204 "
+
+// ================================================================ certificates
+
+let CERT = '{"data":{"certificate":"CERT\n","issuing_ca":"ISSUER","ca_chain":["ONE","TWO"],"private_key":"KEY","private_key_type":"ec","serial_number":"11:22","expiration":4102444800}}'
+
+fn test_certificates() -> ! {
+  let c = pretend.knows({
+    "POST pki/issue/web": CERT.replace("\n", "\\n"),
+    "POST pki/sign/web": '{"data":{"certificate":"CERT","issuing_ca":"ISSUER","serial_number":"33"}}',
+    "POST pki/sign-verbatim/web": '{"data":{"certificate":"CERT","ca_chain":null}}',
+    "POST pki/revoke": '{"data":{"revocation_time":1796119200}}',
+    "POST pki/revoke-with-key": '{"data":{"revocation_time":1796119201}}',
+    "GET pki/certs?list=true": '{"data":{"keys":["11:22"]}}',
+    "GET pki/certs/revoked?list=true": '{"data":{"keys":["33"]}}',
+    "GET pki/cert/11%3A22": '{"data":{"certificate":"CERT","revocation_time":0}}'
+  })
+  let pki = c.pki("pki")
+  let web = pki.issue("web", vault.CertificateRequest("cafe.example.qc.ca", ttl: "72h"))
+  assert_eq(web.private_key, "KEY")
+  assert_eq(web.chain_pem(), "CERT\nONE\nTWO\n")
+  assert(web.seconds_left() > 0)
+  pretend.assert_has(pretend.last(), 'POST pki/issue/web {"common_name":"cafe.example.qc.ca"')
+  pretend.assert_has(pretend.last(), '"ttl":"72h"')
+  assert_eq(vault.Certificate(certificate: "C").seconds_left(), 0)
+
+  let signed = pki.sign("web", "CSR", vault.CertificateRequest("cafe.example.qc.ca"))
+  assert_eq(signed.chain_pem(), "CERT\nISSUER\n")
+  pretend.assert_has(pretend.last(), 'POST pki/sign/web {"csr":"CSR","common_name":"cafe.example.qc.ca"')
+  assert_eq(pki.sign_as_it_is("web", "CSR", "1h")?.chain_pem(), "CERT\n")
+  assert_eq(pki.revoke("11:22")?, 1_796_119_200)
+  assert_eq(pretend.last(), 'POST pki/revoke {"serial_number":"11:22"}')
+  assert_eq(pki.revoke_with_key("CERT", "KEY")?, 1_796_119_201)
+  assert_eq(pki.certificates()?, ["11:22"])
+  assert_eq(pki.revoked()?, ["33"])
+  assert(not pki.certificate("11:22")?.is_revoked())
+}
+
+fn test_an_authority() -> ! {
+  let made = '{"data":{"certificate":"CA","csr":"CSR","private_key":"KEY","issuer_id":"i-1"}}'
+  let c = pretend.answers(fn(s) => authority(s, made))
+  let pki = c.pki("pki")
+  assert_eq(pki.generate_root(vault.Internal, vault.NewAuthority("Example Montreal"))?.issuer_id, "i-1")
+  pretend.assert_has(pretend.last(), 'POST pki/root/generate/internal {"common_name":"Example Montreal"')
+  pretend.assert_has(pretend.last(), '"key_type":"ec"')
+  assert_eq(pki.generate_intermediate(vault.Shown, vault.NewAuthority("Example Laval"))?.csr, "CSR")
+  assert_eq(pretend.last().slice(0, 40), "POST pki/intermediate/generate/exported ")
+  assert_eq(pki.sign_intermediate("CSR", vault.NewAuthority("Example Laval", ttl: "8760h"))?.certificate, "CA")
+  assert_eq(pretend.last(), 'POST pki/root/sign-intermediate {"csr":"CSR","common_name":"Example Laval","ttl":"8760h","max_path_length":-1}')
+  pki.set_signed("CA")
+  assert_eq(pretend.last(), 'POST pki/intermediate/set-signed {"certificate":"CA"}')
+  pki.import_authority("KEY CA")
+  assert_eq(pretend.last(), 'POST pki/config/ca {"pem_bundle":"KEY CA"}')
+
+  // What everybody may read needs no token, and doesn't get one.
+  assert_eq(pki.authority_pem()?, "PEM")
+  assert_eq(pretend.last_header("X-Vault-Token"), "")
+  assert_eq(pki.chain_pem()?, "PEM")
+  assert_eq(pki.crl_pem()?, "PEM")
+  assert_eq(pretend.last(), "GET pki/crl/pem")
+
+  assert_eq(pki.issuers()?, ["a"])
+  let i: Map[String, String] = pki.issuer("default")
+  assert_eq(i["issuer_name"] ?? "", "shop")
+  pki.set_issuer("default", {"issuer_name": "shop"})
+  assert_eq(pretend.last(), 'POST pki/issuer/default {"issuer_name":"shop"}')
+  pki.delete_issuer("default")
+  assert_eq((pki.urls()?.ocsp_servers ?? [])[0], "http://ocsp")
+  pki.set_urls(vault.AuthorityUrls(ocsp_servers: ["http://ocsp"]))
+  assert_eq(pretend.last(), 'POST pki/config/urls {"ocsp_servers":["http://ocsp"]}')
+  pki.rotate_crl()
+  let _ = pki.tidy()
+  assert_eq(pretend.last(), 'POST pki/tidy {"tidy_cert_store":true,"tidy_revoked_certs":true,"tidy_expired_issuers":true}')
+
+  pki.set_role("web", vault.PkiRole(allowed_domains: ["example.qc.ca"], key_type: vault.EcKey))
+  assert_eq(pretend.last(), 'POST pki/roles/web {"allowed_domains":["example.qc.ca"],"key_type":"ec"}')
+  assert(pki.role("web")?.allow_localhost ?? false)
+  assert_eq(pki.roles()?, ["a"])
+  pki.delete_role("web")
+}
+
+fn authority(s: http.Sent, made: String) -> http.Response! {
+  if s.url.contains("list=") {
+    return http.text('{"data":{"keys":["a"]}}')
+  }
+  for end in ["/ca/pem", "/ca_chain", "/crl/pem"] {
+    if s.url.ends_with(end) {
+      return http.text("PEM")
+    }
+  }
+  if s.url.ends_with("/config/urls") {
+    return http.text('{"data":{"ocsp_servers":["http://ocsp"]}}')
+  }
+  if s.url.contains("/issuer/") {
+    return http.text('{"data":{"issuer_name":"shop"}}')
+  }
+  http.text(s.url.contains("/roles/") ? '{"data":{"allow_localhost":true,"key_type":"any"}}' : made)
+}
+
+// ================================================================ SSH
+
+fn test_ssh() -> ! {
+  let role = '{"data":{"key_type":"ca","allow_user_certificates":true}}'
+  let c = pretend.knows({
+    "POST ssh/sign/deploy": '{"data":{"serial_number":"1","signed_key":"ssh-ed25519-cert"}}',
+    "POST ssh/issue/deploy": '{"data":{"serial_number":"2","signed_key":"cert","private_key":"KEY","private_key_type":"ed25519"}}',
+    "POST ssh/creds/door": '{"data":{"username":"ubuntu","ip":"192.0.2.7","port":22,"key":"otp-1","key_type":"otp"}}',
+    "POST ssh/verify": '{"data":{"username":"ubuntu","ip":"192.0.2.7"}}',
+    "POST ssh/lookup": '{"data":{"roles":["door"]}}',
+    "POST ssh/config/ca": DONE,
+    "DELETE ssh/config/ca": DONE,
+    "GET ssh/public_key": "ssh-rsa AAAA",
+    "GET ssh/roles/deploy": role,
+    "POST ssh/roles/deploy": DONE,
+    "DELETE ssh/roles/deploy": DONE,
+    "GET ssh/roles?list=true": '{"data":{"keys":["deploy"]}}',
+    "POST ssh/config/zeroaddress": DONE
+  })
+  let ssh = c.ssh("ssh")
+  let s = ssh.sign("deploy", "ssh-ed25519 AAAA", vault.SshRequest("deploy", "30m", extensions: {"permit-pty": ""}))
+  assert_eq(s.signed_key, "ssh-ed25519-cert")
+  assert_eq(pretend.last(), 'POST ssh/sign/deploy {"public_key":"ssh-ed25519 AAAA","valid_principals":"deploy","ttl":"30m","cert_type":"user","key_id":"","critical_options":{},"extensions":{"permit-pty":""}}')
+  assert_eq(ssh.issue("deploy", "ed25519", 0, vault.SshRequest(certificate: vault.HostCertificate))?.private_key, "KEY")
+  pretend.assert_has(pretend.last(), '"key_type":"ed25519","key_bits":0')
+  pretend.assert_has(pretend.last(), '"cert_type":"host"')
+  assert_eq(ssh.otp("door", "192.0.2.7", "ubuntu")?.key, "otp-1")
+  assert_eq(ssh.verify_otp("otp-1")?.username, "ubuntu")
+  assert_eq(pretend.last_header("X-Vault-Token"), "")
+  assert_eq(ssh.roles_for("192.0.2.7")?, ["door"])
+  ssh.create_authority()
+  assert_eq(pretend.last(), 'POST ssh/config/ca {"generate_signing_key":true}')
+  ssh.set_authority("KEY", "PUB")
+  assert_eq(pretend.last(), 'POST ssh/config/ca {"private_key":"KEY","public_key":"PUB","generate_signing_key":false}')
+  ssh.delete_authority()
+  assert_eq(ssh.authority_key()?, "ssh-rsa AAAA")
+  ssh.set_role("deploy", vault.SshRole("ca", allow_user_certificates: true))
+  assert_eq(pretend.last(), 'POST ssh/roles/deploy {"key_type":"ca","allow_user_certificates":true}')
+  assert_eq(ssh.role("deploy")?.key_type, "ca")
+  assert_eq(ssh.roles()?, ["deploy"])
+  ssh.delete_role("deploy")
+  ssh.set_any_server(["door"])
+  assert_eq(pretend.last(), 'POST ssh/config/zeroaddress {"roles":["door"]}')
+}
+
+// ================================================================ second factors
+
+fn test_totp() -> ! {
+  let c = pretend.knows({
+    "POST totp/keys/marie": '{"data":{"barcode":"iVBO","url":"otpauth://totp/x"}}',
+    "POST totp/keys/bank": DONE,
+    "GET totp/keys/marie": '{"data":{"account_name":"marie","algorithm":"SHA1","digits":6,"issuer":"Example","period":30}}',
+    "GET totp/keys?list=true": '{"data":{"keys":["marie"]}}',
+    "DELETE totp/keys/marie": DONE,
+    "GET totp/code/bank": '{"data":{"code":"123456"}}',
+    "POST totp/code/marie": '{"data":{"valid":true}}'
+  })
+  let totp = c.totp("totp")
+  let made = totp.create("marie", vault.NewTotpKey(true, "Example", "marie"))
+  assert_eq(made.url, "otpauth://totp/x")
+  pretend.assert_has(pretend.last(), '"generate":true,"issuer":"Example","account_name":"marie"')
+  assert_eq(totp.create("bank", vault.NewTotpKey(url: "otpauth://totp/y"))?.url, "")
+  assert_eq(totp.key("marie")?.period, 30)
+  assert_eq(totp.keys()?, ["marie"])
+  totp.delete("marie")
+  assert_eq(totp.code("bank")?, "123456")
+  assert(totp.check("marie", "123456")?)
+  assert_eq(pretend.last(), 'POST totp/code/marie {"code":"123456"}')
+}
+
+// ================================================================ who people are
+
+fn test_identity() -> ! {
+  let entity = '{"data":{"id":"e-1","name":"marie","policies":["orders"],"metadata":null,"aliases":[{"id":"a-1","name":"m","mount_accessor":"acc","canonical_id":"e-1"}]}}'
+  let c = pretend.knows({
+    "POST identity/entity/name/marie": '{"data":{"id":"e-1"}}',
+    "POST identity/entity/name/jean": DONE,
+    "GET identity/entity/name/marie": entity,
+    "GET identity/entity/id/e-1": entity,
+    "DELETE identity/entity/name/marie": DONE,
+    "GET identity/entity/name?list=true": '{"data":{"keys":["marie"]}}',
+    "POST identity/entity/merge": DONE,
+    "POST identity/lookup/entity": entity,
+    "POST identity/entity-alias": '{"data":{"id":"a-2"}}',
+    "GET identity/entity-alias/id/a-1": '{"data":{"id":"a-1","name":"m"}}',
+    "DELETE identity/entity-alias/id/a-1": DONE,
+    "GET identity/entity-alias/id?list=true": '{"data":{"keys":["a-1"]}}',
+    "POST identity/group/name/staff": '{"data":{"id":"g-1"}}',
+    "GET identity/group/name/staff": '{"data":{"id":"g-1","name":"staff","type":"internal"}}',
+    "DELETE identity/group/name/staff": DONE,
+    "GET identity/group/name?list=true": '{"data":{"keys":["staff"]}}',
+    "POST identity/group-alias": '{"data":{"id":"ga-1"}}',
+    "DELETE identity/group-alias/id/ga-1": DONE,
+    "GET identity/oidc/token/shop": '{"data":{"token":"a.b.c"}}',
+    "POST identity/oidc/introspect": '{"active":true}'
+  })
+  let id = c.identity()
+  assert_eq(id.set_entity("marie", vault.Entity(policies: ["orders"]))?, "e-1")
+  assert_eq(pretend.last(), 'POST identity/entity/name/marie {"policies":["orders"],"disabled":false}')
+  assert_eq(id.set_entity("jean", vault.Entity())?, "")
+  assert_eq(id.entity("marie")?.id, "e-1")
+  assert_eq((id.entity_by_id("e-1")?.aliases ?? [])[0].mount_accessor, "acc")
+  assert_eq(id.entities()?, ["marie"])
+  id.merge("e-1", ["e-2"])
+  assert_eq(pretend.last(), 'POST identity/entity/merge {"from_entity_ids":["e-2"],"to_entity_id":"e-1"}')
+  assert_eq(id.find_entity("m", "acc")?.name, "marie")
+  id.delete_entity("marie")
+  assert_eq(id.create_alias("m", "e-1", "acc")?, "a-2")
+  assert_eq(pretend.last(), 'POST identity/entity-alias {"name":"m","canonical_id":"e-1","mount_accessor":"acc"}')
+  assert_eq(id.alias("a-1")?.name, "m")
+  assert_eq(id.aliases()?, ["a-1"])
+  id.delete_alias("a-1")
+  assert_eq(id.set_group("staff", vault.Group(member_entity_ids: ["e-1"]))?, "g-1")
+  assert_eq(pretend.last(), 'POST identity/group/name/staff {"type":"internal","member_entity_ids":["e-1"]}')
+  let _ = id.set_group("staff", vault.Group(type: "external"))
+  assert_eq(id.group("staff")?.type, "internal")
+  assert_eq(id.groups()?, ["staff"])
+  id.delete_group("staff")
+  assert_eq(id.create_group_alias("s", "g-1", "acc")?, "ga-1")
+  id.delete_group_alias("ga-1")
+  assert_eq(id.signed_token("shop")?, "a.b.c")
+  assert(id.check_token("a.b.c")?)
+
+  let nobody = pretend.answers(fn(_s) => http.text("").status(204))
+  assert_eq(pretend.kind_of(pretend.failure(nobody.identity().find_entity("m", "acc"))), "NotFound")
+}

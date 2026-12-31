@@ -1,0 +1,156 @@
+// Encryption, signatures and keys that stay in Vault.
+
+import base64
+import tests.pretend
+import vault
+
+fn b64(text: String) -> String {
+  base64.encode(text.to_bytes())
+}
+
+fn client(rules: Map[String, String]) -> vault.Transit! {
+  pretend.knows(rules)?.transit("transit")
+}
+
+fn test_encrypting() -> ! {
+  let t = client({
+    "POST transit/encrypt/cards": '{"data":{"ciphertext":"vault:v1:abc","key_version":1}}',
+    "POST transit/decrypt/cards": '{"data":{"plaintext":"' + b64("4111") + '"}}',
+    "POST transit/rewrap/cards": '{"data":{"ciphertext":"vault:v2:abc"}}'
+  })
+  assert_eq(t.encrypt("cards", "4111".to_bytes())?, "vault:v1:abc")
+  assert_eq(pretend.last(), 'POST transit/encrypt/cards {"plaintext":"' + b64("4111") + '","context":"","associated_data":"","key_version":0}')
+  assert_eq(t.decrypt("cards", "vault:v1:abc")?.to_string() ?? "", "4111")
+  let around = vault.Around("shop-7".to_bytes(), "row 9".to_bytes(), 3)
+  let _ = t.encrypt_with("cards", "4111".to_bytes(), around)
+  pretend.assert_has(pretend.last(), '"context":"' + b64("shop-7") + '","associated_data":"' + b64("row 9") + '","key_version":3')
+  let _ = t.decrypt_with("cards", "vault:v1:abc", around)
+  assert_eq(t.rewrap("cards", "vault:v1:abc")?, "vault:v2:abc")
+  let _ = t.rewrap_with("cards", "vault:v1:abc", around)
+  pretend.assert_has(pretend.last(), '"key_version":3')
+}
+
+fn test_answers_that_are_not_right() -> ! {
+  let t = client({"POST transit/decrypt/cards": '{"data":{"plaintext":"%%%"}}'})
+  pretend.assert_has(pretend.failure(t.decrypt("cards", "x")).message, "isn't base64")
+}
+
+// Each has its own result, and a wrong count is nobody's.
+fn test_many_at_once() -> ! {
+  let t = client({
+    "POST transit/encrypt/cards": '{"data":{"batch_results":[{"ciphertext":"c1"},{"error":"no key"}]}}',
+    "POST transit/decrypt/cards": '{"data":{"batch_results":[{"plaintext":"' + b64("a") + '"},{"error":"bad"}]}}',
+    "POST transit/rewrap/cards": '{"data":{"batch_results":[{"ciphertext":"c2"}]}}'
+  })
+  let all = t.encrypt_all("cards", ["a".to_bytes(), "b".to_bytes()])
+  assert_eq(all[0]?, "c1")
+  pretend.assert_has(pretend.failure(all[1]).message, "no key")
+  pretend.assert_has(pretend.last(), '"partial_failure_response_code":200')
+  let back = t.decrypt_all("cards", ["c1", "c2"])
+  assert_eq(back[0]?.to_string() ?? "", "a")
+  assert_eq(pretend.kind_of(pretend.failure(back[1])), "Invalid")
+  assert_eq(t.rewrap_all("cards", ["c1"])?[0]?, "c2")
+  let few: List[String!]! = t.encrypt_all("cards", ["a".to_bytes()])
+  pretend.assert_has(pretend.failure(few).message, "1 were asked, and 2 came back")
+}
+
+fn test_signing() -> ! {
+  let t = client({
+    "POST transit/sign/orders": '{"data":{"batch_results":[{"signature":"vault:v1:s"}]}}',
+    "POST transit/verify/orders": '{"data":{"batch_results":[{"valid":true}]}}',
+    "POST transit/hmac/orders": '{"data":{"batch_results":[{"hmac":"vault:v1:h"}]}}',
+    "POST transit/cmac/orders": '{"data":{"batch_results":[{"cmac":"vault:v1:m"}]}}'
+  })
+  let data = "order 7".to_bytes()
+  assert_eq(t.sign("orders", data)?, "vault:v1:s")
+  pretend.assert_has(pretend.last(), '"prehashed":false,"hash_algorithm":"sha2-256","signature_algorithm":"pss","marshaling_algorithm":"asn1","key_version":0')
+  let how = vault.Signing(vault.Sha512, vault.Pkcs1, vault.Jws, true, "ctx".to_bytes(), 2)
+  assert_eq(t.sign_with("orders", data, how)?, "vault:v1:s")
+  pretend.assert_has(pretend.last(), '"context":"' + b64("ctx") + '"')
+  pretend.assert_has(pretend.last(), '"prehashed":true,"hash_algorithm":"sha2-512","signature_algorithm":"pkcs1v15","marshaling_algorithm":"jws","key_version":2')
+  assert(t.verify("orders", data, "vault:v1:s")?)
+  pretend.assert_has(pretend.last(), '"signature":"vault:v1:s"')
+  assert(t.verify_all("orders", [vault.ToVerify(data, "vault:v1:s")], how)?[0]?)
+  assert_eq(t.hmac("orders", data, vault.Sha256)?, "vault:v1:h")
+  assert_eq(t.hmac_all("orders", [data], vault.Sha256)?[0]?, "vault:v1:h")
+  assert(t.verify_hmac("orders", data, "vault:v1:h", vault.Sha256)?)
+  pretend.assert_has(pretend.last(), '"hmac":"vault:v1:h"')
+  assert_eq(t.cmac("orders", data)?, "vault:v1:m")
+}
+
+fn test_keys_for_large_things() -> ! {
+  let t = client({
+    "POST transit/datakey/plaintext/files": '{"data":{"plaintext":"' + b64("k".repeat(32)) + '","ciphertext":"vault:v1:k"}}',
+    "POST transit/datakey/wrapped/files": '{"data":{"ciphertext":"vault:v1:w"}}',
+    "POST transit/decrypt/files": '{"data":{"plaintext":"' + b64("k") + '"}}',
+    "POST transit/random/16": '{"data":{"random_bytes":"' + b64("r") + '"}}',
+    "POST transit/hash": '{"data":{"sum":"ab12"}}'
+  })
+  let k = t.data_key("files", 256, vault.Around())
+  assert_eq(k.plaintext.len(), 32)
+  assert_eq(k.ciphertext, "vault:v1:k")
+  assert_eq(t.hidden_data_key("files", 256, vault.Around())?, "vault:v1:w")
+  assert_eq(t.open_data_key("files", "vault:v1:k", vault.Around())?.len(), 1)
+  assert_eq(t.random(16)?.len(), 1)
+  assert_eq(pretend.kind_of(pretend.failure(t.random(0))), "Invalid")
+  assert_eq(t.hash("a".to_bytes(), vault.Sha256)?, "ab12")
+  pretend.assert_has(pretend.last(), '"algorithm":"sha2-256","format":"hex"')
+
+  let w = client({"POST transit/datakey/plaintext/files": '{"wrap_info":{"token":"hvs.w","ttl":60,"creation_path":"transit/datakey/plaintext/files"}}'})
+  assert_eq(w.data_key_wrapped("files", 256, vault.Around(), 60)?.token, "hvs.w")
+  assert_eq(pretend.last_header("X-Vault-Wrap-TTL"), "60")
+}
+
+fn test_the_keys() -> ! {
+  let t = client({
+    "GET transit/keys/cards": '{"data":{"name":"cards","type":"ed25519","latest_version":2,"keys":{"1":{"public_key":"pk1"},"2":{"creation_time":"x"}}}}',
+    "GET transit/keys/aes": '{"data":{"name":"aes","type":"aes256-gcm96","latest_version":2,"keys":{"1":1700000000}}}',
+    "GET transit/keys?list=true": '{"data":{"keys":["cards"]}}',
+    "GET transit/export/signing-key/cards": '{"data":{"keys":{"1":"private"}}}',
+    "GET transit/export/public-key/cards/latest": '{"data":{"keys":{"2":"public"}}}',
+    "GET transit/backup/cards": '{"data":{"backup":"all of it"}}',
+    "GET transit/wrapping_key": '{"data":{"public_key":"PEM"}}',
+    "POST transit/keys/cards": "204 ",
+    "DELETE transit/keys/cards": "204 ",
+    "POST transit/keys/cards/rotate": "204 ",
+    "POST transit/keys/cards/config": "204 ",
+    "POST transit/keys/cards/trim": "204 ",
+    "POST transit/keys/cards/import": "204 ",
+    "POST transit/keys/cards/import_version": "204 ",
+    "POST transit/restore/cards": "204 ",
+    "POST transit/config/keys": "204 ",
+    "POST transit/cache-config": "204 "
+  })
+  t.create_key("cards", vault.NewKey(vault.Ed25519, exportable: true))
+  pretend.assert_has(pretend.last(), 'POST transit/keys/cards {"type":"ed25519","derived":false,"convergent_encryption":false,"exportable":true')
+  assert_eq(t.key("cards")?.latest_version, 2)
+  assert_eq(t.key("aes")?.type, "aes256-gcm96")
+  let public = t.public_keys("cards")
+  assert_eq(public["1"] ?? "", "pk1")
+  assert_eq(public["2"] ?? "?", "")
+  assert_eq(t.keys()?, ["cards"])
+  t.rotate_key("cards")
+  assert_eq(pretend.last(), "POST transit/keys/cards/rotate")
+  t.change_key("cards", vault.KeyChange(deletion_allowed: true))
+  assert_eq(pretend.last(), 'POST transit/keys/cards/config {"deletion_allowed":true}')
+  t.trim_key("cards", 2)
+  assert_eq(pretend.last(), 'POST transit/keys/cards/trim {"min_available_version":2}')
+  t.delete_key("cards")
+  assert_eq(t.export_key("cards", vault.SigningKey, "")?["1"] ?? "", "private")
+  assert_eq(t.export_key("cards", vault.PublicKey, "latest")?["2"] ?? "", "public")
+  assert_eq(t.backup_key("cards")?, "all of it")
+  t.restore_key("cards", "all of it")
+  assert_eq(pretend.last(), 'POST transit/restore/cards {"backup":"all of it"}')
+  assert_eq(t.wrapping_key()?, "PEM")
+  let hashes = {"SHA1": vault.Sha1, "SHA224": vault.Sha224, "SHA256": vault.Sha256, "SHA384": vault.Sha384, "SHA512": vault.Sha512}
+  for name, hash in hashes {
+    t.import_key("cards", "wrapped", hash, vault.NewKey())
+    pretend.assert_has(pretend.last(), '"hash_function":"' + name + '","type":"aes256-gcm96"')
+  }
+  t.import_version("cards", "wrapped", vault.Sha256)
+  assert_eq(pretend.last(), 'POST transit/keys/cards/import_version {"ciphertext":"wrapped","hash_function":"SHA256"}')
+  t.make_keys_when_missing(false)
+  assert_eq(pretend.last(), 'POST transit/config/keys {"disable_upsert":true}')
+  t.set_cache_size(500)
+  assert_eq(pretend.last(), 'POST transit/cache-config {"size":500}')
+}

@@ -43,11 +43,15 @@ type LeaseLife implements Life {
     let body = Renewal(held.id, self.client.settings.renew_seconds)
     let a = self.client.request(kinds.Post, "sys/leases/renew").safe_to_repeat().json(body).send()
 
+    if a.lease_seconds == 0 {
+      return Failed("vault: this lease has no more time")
+    }
+
     // The secret stays the same: only its lease is longer.
     var kept = held.answer
     kept.lease_seconds = a.lease_seconds
     kept.came_at = a.came_at
-    Held(kept, held.id, a.lease_seconds > 0 ? a.lease_seconds : 1, a.renewable)
+    Held(kept, held.id, a.lease_seconds, a.renewable)
   }
 
   fn give_back(self, held: Held) {

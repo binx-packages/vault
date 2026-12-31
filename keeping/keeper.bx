@@ -138,6 +138,10 @@ private type State {
   stale: Bool = false
   waiting: List[Channel[Held!]] = []
 
+  // The last one that was given to anybody, also when it isn't good any more.
+  #[Sensitive]
+  last: String = ""
+
   // The last one that Vault refused.
   #[Sensitive]
   refused: String = ""
@@ -167,10 +171,9 @@ private fn keep(k: Keeper, tell: fn(Held)) {
       Need(refused, reply) -> s = needed(k, s, refused, reply)
 
       Done(renewed, got) -> {
-        let had = held_id(s)
+        let had = s.last
         s = done(k, s, renewed, got)
-        let has = held_id(s)
-        if had != "" and has != "" and had != has {
+        if had != "" and s.last != had {
           for box in listeners.values() {
             box.send(Fresh)
           }
@@ -346,6 +349,7 @@ private fn received(k: Keeper, given: State, h: Held, renewed: Bool) -> State {
   let e = Entry(h, life == 0 ? 0 : now + life)
   k.table.put("now", e)
   s.entry = e
+  s.last = h.id
   s.failure = none
   s.rest_until = 0
   s.rest_ms = k.settings.rest_ms
@@ -356,7 +360,7 @@ private fn received(k: Keeper, given: State, h: Held, renewed: Bool) -> State {
   }
 
   // Less than half of what the first one had: its longest life comes closer.
-  let capped = renewed and h.seconds < s.first_seconds / 2
+  let capped = renewed and h.seconds * 2 < s.first_seconds
   s.replace = k.life.again() and (capped or not h.renewable)
   s.act_at = if life == 0 or not s.replace and not h.renewable {
     0
