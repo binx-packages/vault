@@ -1,0 +1,572 @@
+/*
+  client: one Vault, and a token that's kept good. Make one when the program starts:
+  every process can use it, copies are cheap, and they share the token.
+*/
+
+import calls.answer.{Answer, Auth, Wrapped}
+import calls.index.{Index}
+import calls.request.{Request}
+import core.addresses.{Place}
+import core.files
+import core.kinds.{AuthMethod, Method}
+import core.names
+import core.settings.{Factor, Settings}
+import crypto
+import fs
+import http
+import json
+import keeping.keeper.{Keeper}
+import keeping.token.{TokenLife}
+import os
+import retry
+import secrets.amazon.{Amazon}
+import secrets.cubbyhole.{Cubbyhole}
+import secrets.database.{Database}
+import secrets.identity.{Identity}
+import secrets.kv.{Kv}
+import secrets.kv1.{Kv1}
+import secrets.pki.{Pki}
+import secrets.ssh.{Ssh}
+import secrets.totp.{Totp}
+import secrets.transit.{Transit}
+import shared
+import signin.secret.{Hidden}
+import signin.source.{SignIn}
+import system.auth_mount.{AuthMount}
+import system.leases.{Leases}
+import system.sys.{Sys}
+import system.tokens.{Tokens}
+import system.wrapping
+import time
+
+let TOKEN = "X-Vault-Token"
+
+// Who hears about each call (see `traced`).
+private type Tracer {
+  start: fn(List[String]) -> String
+  end: fn(String, List[String])
+}
+
+// Where the token comes from.
+private enum Signer {
+  NoToken
+  Fixed(token: Hidden)
+  Signs(keeper: Keeper, again: Bool)
+}
+
+type Client {
+  place: Place
+  settings: Settings
+  private signer: Signer
+  private index: Index
+
+  // The file with the certificate authorities, made of the settings. "": the system's.
+  private ca: String = ""
+
+  // When a token was last looked up because of a 403.
+  private doubted: shared.Number
+  private own_policy: retry.Policy? = none
+  private tracer: Tracer? = none
+
+  // ================================================================ any path
+
+  /*
+    The secret at a path, as a type of yours. Paths are as Vault's documentation writes
+    them, without the /v1/ before them:
+
+      let menu: Menu = client.read("cubbyhole/menu")
+
+    Names that come from outside go through `vault.path`, which refuses those that would
+    lead somewhere else.
+  */
+  fn read[T](self, path: String) -> T! {
+    self.at(kinds.Get, path)?.read()
+  }
+
+  // Writes any value, and gives what Vault says.
+  fn write[T](self, path: String, value: T) -> Answer! {
+    self.at(kinds.Post, path)?.json(value).send()
+  }
+
+  // The same for a path that wants nothing: "database/rotate-root/shop".
+  fn run(self, path: String) -> Answer! {
+    self.at(kinds.Post, path)?.send()
+  }
+
+  // Changes only the fields of `value`. A path has to know how: key/value version 2 does.
+  fn patch[T](self, path: String, value: T) -> Answer! {
+    self.at(kinds.Patch, path)?.text(json.encode_with_secrets(value), "application/merge-patch+json").send()
+  }
+
+  // The names under a path. Those that end with / have others under them.
+  fn list(self, path: String) -> List[String]! {
+    self.at(kinds.Get, path)?.names()
+  }
+
+  fn delete(self, path: String) -> ! {
+    let _ = self.at(kinds.Delete, path)?.send()
+  }
+
+  // What Vault says about a path: what it's for, and what it takes.
+  fn help(self, path: String) -> String! {
+    let h: Help = self.at(kinds.Get, path)?.query("help", "1").read_whole()
+    h.help
+  }
+
+  // A call to complete: parameters, headers, limits (calls/request.bx).
+  fn at(self, method: Method, path: String) -> Request! {
+    Request(self, method, names.several("the path", path)?)
+  }
+
+  // The same with a path that `vault.path` made, or that has only fixed words.
+  fn request(self, method: Method, path: String) -> Request {
+    Request(self, method, path)
+  }
+
+  // ================================================================ secrets
+
+  // Key/value secrets with versions, at their usual place "secret", or another.
+  fn kv(self, mount: String) -> Kv {
+    Kv(self, mount)
+  }
+
+  // Key/value secrets without versions.
+  fn kv1(self, mount: String) -> Kv1 {
+    Kv1(self, mount)
+  }
+
+  // Passwords for databases, made when somebody needs one.
+  fn database(self, mount: String) -> Database {
+    Database(self, mount)
+  }
+
+  // Encryption and signatures with keys that never leave Vault.
+  fn transit(self, mount: String) -> Transit {
+    Transit(self, mount)
+  }
+
+  // Certificates.
+  fn pki(self, mount: String) -> Pki {
+    Pki(self, mount)
+  }
+
+  fn ssh(self, mount: String) -> Ssh {
+    Ssh(self, mount)
+  }
+
+  // The six digits of a second factor.
+  fn totp(self, mount: String) -> Totp {
+    Totp(self, mount)
+  }
+
+  // Keys for Amazon Web Services.
+  fn amazon(self, mount: String) -> Amazon {
+    Amazon(self, mount)
+  }
+
+  // A place of this token's own, which ends with it.
+  fn cubbyhole(self) -> Cubbyhole {
+    Cubbyhole(self)
+  }
+
+  // ================================================================ running a Vault
+
+  fn sys(self) -> Sys {
+    Sys(self)
+  }
+
+  // A way to sign in, where it's mounted: `client.auth(vault.AppRoleAuth, "approle")`.
+  fn auth(self, method: AuthMethod, mount: String) -> AuthMount {
+    AuthMount(self, method, mount)
+  }
+
+  fn tokens(self) -> Tokens {
+    Tokens(self)
+  }
+
+  // People and programs, and the groups they're in.
+  fn identity(self) -> Identity {
+    Identity(self)
+  }
+
+  fn leases(self) -> Leases {
+    Leases(self)
+  }
+
+  // ================================================================ wrapped answers
+
+  // Keeps any value in Vault for `seconds`, and gives the token that opens it once.
+  fn wrap[T](self, value: T, seconds: Int) -> Wrapped! {
+    self.request(kinds.Post, "sys/wrapping/wrap").json(value).wrapped(seconds)
+  }
+
+  /*
+    Opens a wrapped answer. `from` is the path of the call whose answer it has to be,
+    "auth/approle/role/orders/secret-id": somebody who opened it on the way could have
+    wrapped something else in its place. `vault.was_opened(e)` says whether that, or its
+    end, is why it didn't work.
+  */
+  fn unwrap(self, token: String, from: String) -> Answer! {
+    wrapping.unwrap(self, token, from)
+  }
+
+  // The same without asking where it comes from. Only for one that you wrapped yourself.
+  fn unwrap_unchecked(self, token: String) -> Answer! {
+    wrapping.open(self, token)
+  }
+
+  // What a wrapping token is for, without opening it.
+  fn look_at_wrapped(self, token: String) -> Wrapped! {
+    wrapping.look(self, token)
+  }
+
+  // A new token for the same wrapped answer, with its whole time again.
+  fn rewrap(self, token: String) -> Wrapped! {
+    wrapping.again(self, token)
+  }
+
+  // ================================================================ the token
+
+  // The token that's good now, with what's known about it.
+  fn token(self) -> Auth! {
+    match self.signer {
+      NoToken -> Unauthorized("vault: this client has no token")
+      Fixed(h) -> Auth(h.text)
+      Signs(k, _) -> k.get()?.answer.auth ?? Auth("")
+    }
+  }
+
+  /*
+    Sends what proves who somebody is, and reads the token that comes back. For a way to
+    sign in of your own (signin/source.bx).
+  */
+  fn sign_in_at[T](self, path: String, value: T) -> Auth! {
+    self.signed_in(self.at(kinds.Post, path)?.json(value).safe_to_repeat())
+  }
+
+  // The same with a request that has more in it.
+  fn signed_in(self, request: Request) -> Auth! {
+    let a = request.send() catch Forbidden(e) {
+      return Unauthorized(e.message, e.fields)
+    } catch Invalid(e) {
+      // A wrong password is a 400 for Vault.
+      return Unauthorized(e.message, e.fields)
+    }
+    match a.auth {
+      some(auth) -> auth.token == "" ? self.second_factor(a, request)? : auth
+      none -> Unauthorized("vault: {request.path}: the answer has no token in it")
+    }
+  }
+
+  private fn second_factor(self, a: Answer, request: Request) -> Auth! {
+    let m: MfaAnswer = answer.read_whole(a.body)
+    let wanted = m.auth.mfa_requirement ?? MfaRequirement()
+    let ask = match self.settings.second_factor {
+      some(f) -> f
+      none -> return Unauthorized("vault: {request.path}: a second factor is wanted: Settings(second_factor: ...) gives its code")
+    }
+
+    var codes: Map[String, List[String]] = {}
+    for rule in wanted.mfa_constraints.values() {
+      match rule.any.first() {
+        some(factor) -> codes[factor.id] = [ask(factor)?]
+        none -> {}
+      }
+    }
+    if codes.len() == 0 {
+      return Unauthorized("vault: {request.path}: the answer has no token in it")
+    }
+    let body = MfaCodes(wanted.mfa_request_id, codes)
+    let done = self.request(kinds.Post, "sys/mfa/validate").json(body).tries(1).send()
+    match done.auth {
+      some(auth) -> auth
+      none -> Unauthorized("vault: sys/mfa/validate: the answer has no token in it")
+    }
+  }
+
+  // ================================================================ the same with something else
+
+  // In another namespace, with the same token: "admin/quebec" (Vault Enterprise, OpenBao).
+  fn in_namespace(self, namespace: String) -> Client! {
+    var c = self
+    c.settings.namespace = namespace == "" ? "" : checked_namespace(namespace)?
+    c
+  }
+
+  // With a token that you have. It isn't renewed.
+  fn with_token(self, text: String) -> Client! {
+    token.check(text)
+    var c = self
+    c.signer = Fixed(Hidden(text))
+    c
+  }
+
+  fn without_token(self) -> Client {
+    var c = self
+    c.signer = NoToken
+    c
+  }
+
+  // With your own way of trying again: with a budget or a breaker, say, of the package
+  // retry. Which calls are safe to repeat stays decided here.
+  fn with_retries(self, policy: retry.Policy) -> Client {
+    var c = self
+    c.own_policy = policy
+    c
+  }
+
+  /*
+    With each call reported: `start` gets names and values, as OpenTelemetry calls them,
+    and gives back a text of yours; `end` gets that text and what happened. No secret is
+    in them.
+  */
+  fn traced(self, start: fn(List[String]) -> String, end: fn(String, List[String])) -> Client {
+    var c = self
+    c.tracer = Tracer(start, end)
+    c
+  }
+
+  /*
+    Ends the client's process, and revokes the token that it signed in for: every
+    password that was given to it stops working too. Call it when the program ends. A
+    token that you gave is left alone.
+  */
+  fn close(self) {
+    match self.signer {
+      Signs(k, _) -> k.close(self.settings.revoke_on_close)
+      _ -> {}
+    }
+  }
+
+  // ================================================================ for the calls
+
+  // Who keeps the token, when somebody does.
+  fn keeper(self) -> Keeper? {
+    match self.signer {
+      Signs(k, _) -> k
+      _ -> none
+    }
+  }
+
+  fn can_sign_in(self) -> Bool {
+    match self.signer {
+      Signs(_, again) -> again
+      _ -> false
+    }
+  }
+
+  // The headers of a call. `refused`: a token that Vault didn't take, "" for none.
+  fn headers(self, refused: String) -> Map[String, String]! {
+    var out = self.settings.headers
+    if self.settings.mfa != "" {
+      out["x-vault-mfa"] = self.settings.mfa
+    }
+    let state = self.settings.read_your_writes ? self.index.state() : ""
+    if state != "" {
+      out[index.HEADER] = state
+      if self.settings.when_behind == kinds.AskActive {
+        out["x-vault-inconsistent"] = "forward-active-node"
+      }
+    }
+    if self.settings.namespace != "" {
+      out["x-vault-namespace"] = self.settings.namespace
+    }
+
+    // An agent can be told to take only calls that say this, which a page in somebody's
+    // browser can't.
+    out["x-vault-request"] = "true"
+    let text = match self.signer {
+      NoToken -> ""
+      Fixed(h) -> h.text
+      Signs(k, _) -> (refused == "" ? k.get()? : k.instead_of(refused)?).id
+    }
+    if text != "" {
+      out[TOKEN] = text
+    }
+    out
+  }
+
+  // The codes and the headers of the settings: no message has them.
+  fn secrets(self) -> List[String] {
+    var out = self.settings.headers.values()
+    let code = self.settings.mfa
+    out.push(code)
+    out.push(code.slice((code.find_last(":") ?? -1) + 1, code.len()))
+    out
+  }
+
+  // Remembers how far the cluster is.
+  fn learn(self, r: http.Response) {
+    if self.settings.read_your_writes {
+      match r.header_of(index.HEADER) {
+        some(state) -> self.index.record(state)
+        none -> {}
+      }
+    }
+  }
+
+  /*
+    Whether a token that got a 403 has ended. Older Vaults say the same words for a token
+    that doesn't exist and for a path that isn't allowed, so the token is looked up, now
+    and then.
+  */
+  fn is_dead(self, text: String) -> Bool {
+    let now = time.now().unix_ms()
+    let last = self.doubted.get()
+    if now - last < self.settings.doubt_ms or not self.doubted.swap(last, now) {
+      return false
+    }
+    let got: Answer! = self.look_up(text)
+    match got {
+      err(Forbidden) -> true
+      err(Unauthorized) -> true
+      _ -> false
+    }
+  }
+
+  private fn look_up(self, text: String) -> Answer! {
+    self.with_token(text)?.request(kinds.Get, "auth/token/lookup-self").tries(1).send()
+  }
+
+  // A request with the settings' limits and certificates. It follows no redirect.
+  fn pending(self) -> http.Pending {
+    let c = self.settings
+    let me = "vault-binx/0.1 binx/{os.binx_version()}"
+    var ask = (
+      http
+      .timeout(c.timeout_ms)
+      .connect_timeout(c.connect_timeout_ms)
+      .max_size(c.max_answer)
+      .without_redirecting()
+      .with_headers({"User-Agent": c.agent == "" ? me : "{c.agent} {me}"})
+    )
+    if self.ca != "" {
+      ask = ask.with_ca(self.ca)
+    }
+    c.certificate == "" ? ask : ask.with_cert(c.certificate, c.certificate_key)
+  }
+
+  // The file with the certificate authorities, "" for the system's.
+  fn authorities_file(self) -> String {
+    self.ca
+  }
+
+  // Yours, or the one of the settings.
+  fn policy(self) -> retry.Policy {
+    let c = self.settings
+    self.own_policy ?? retry.exponential(c.first_pause_ms).longest(c.longest_pause_ms).tries(c.tries).within(c.all_tries_ms).patience(c.patience_ms)
+  }
+
+  // Waits until the settings' `rate` allows one more.
+  fn wait_turn(self) -> ! {
+    match self.settings.rate {
+      some(r) -> r.wait("vault")?
+      none -> {}
+    }
+  }
+
+  // Tells the tracer that a call begins. "" when nobody listens.
+  fn trace_start(self, about: List[String]) -> String {
+    match self.tracer {
+      some(t) -> t.start(about)
+      none -> ""
+    }
+  }
+
+  fn trace_end(self, span: String, about: List[String]) {
+    match self.tracer {
+      some(t) -> t.end(span, about)
+      none -> {}
+    }
+  }
+}
+
+private type Help {
+  help: String = ""
+}
+
+private type MfaRule {
+  any: List[Factor] = []
+}
+
+private type MfaRequirement {
+  mfa_request_id: String = ""
+  mfa_constraints: Map[String, MfaRule] = {}
+}
+
+private type MfaAuth {
+  mfa_requirement: MfaRequirement? = none
+}
+
+private type MfaAnswer {
+  auth: MfaAuth
+}
+
+private type MfaCodes {
+  mfa_request_id: String
+  mfa_payload: Map[String, List[String]]
+}
+
+private fn checked_namespace(namespace: String) -> String! {
+  let _ = names.several("the namespace", namespace)
+  addresses.without_slash(namespace)
+}
+
+// ================================================================ making one
+
+fn make(place: Place, how: SignIn, given: Settings) -> Client! {
+  var settings = given
+  if settings.namespace != "" {
+    settings.namespace = checked_namespace(settings.namespace)?
+  }
+  for name in settings.headers.keys() {
+    let small = name.lower()
+    if small == "x-vault-token" or small == "authorization" {
+      return Invalid("vault: the token doesn't go in Settings(headers:): give it as the way to sign in, vault.token(...)")
+    }
+  }
+  if (settings.certificate == "") != (settings.certificate_key == "") {
+    return Invalid("vault: a certificate and its key go together")
+  }
+
+  var c = Client(place, settings, NoToken, index.start(), authorities(settings)?, shared.number(0))
+  match how.ready() {
+    Nobody -> {}
+    Already(h) -> c = c.with_token(h.text)?
+    Asks -> {
+      let k = keeper.start(TokenLife(how, c), settings, fn(_h) {})
+      c.signer = Signs(k, how.again())
+    }
+  }
+  c
+}
+
+/*
+  One file with every certificate authority of the settings. BinX's client reads a file,
+  and a folder or a text has to become one: it's in the program's own temporary folder,
+  which nobody else can read or change.
+*/
+private fn authorities(c: Settings) -> String! {
+  if c.ca_pem == "" and c.ca_folder == "" {
+    return c.ca_file
+  }
+  var parts: List[String] = [c.ca_pem]
+  if c.ca_file != "" {
+    parts.push(files.read_limited(c.ca_file, "the certificates", c.max_file)?)
+  }
+  if c.ca_folder != "" {
+    for name in fs.list(c.ca_folder)? {
+      let path = "{c.ca_folder}/{name}"
+      if fs.info(path)?.kind == fs.Regular {
+        parts.push(files.read_limited(path, "the certificate", c.max_file)?)
+      }
+    }
+  }
+  let all = parts.join("\n")
+  if not all.contains("-----BEGIN CERTIFICATE-----") {
+    return Invalid("vault: there's no certificate in what the settings say about certificate authorities")
+  }
+  let path = "{fs.temp_dir()?}/vault-ca-{crypto.random_bytes(8).hex()}.pem"
+  fs.write(path, all)
+  path
+}

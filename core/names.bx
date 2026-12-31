@@ -1,0 +1,80 @@
+/*
+  names: paths made of names, some of them from outside.
+
+  Vault decodes an address before it looks at it, so a / written %2F is a / again when it
+  arrives: "orders%2F..%2F..%2Fsys" would lead somewhere else, with the program's token.
+  So a name that can't be one part of a path isn't encoded, it's refused.
+*/
+
+import url
+
+/*
+  A path with names in it:
+
+    path('database/creds/{role}', {"role": "orders"})
+    path('{+mount}/data/{+name}', {"mount": "secret", "name": "shop/db"})
+
+  Each name is one part of the path. With a +, it may have several, with / between them.
+  Invalid when one is empty, `.` or `..`, ends with a point (Vault can't find those), or
+  has a control character in it.
+*/
+fn path(template: String, names: Map[String, String]) -> String! {
+  var out: List[String] = []
+  var at = 0
+  while at < template.len() {
+    let open = template.find("\{", at) ?? template.len()
+    out.push(template.slice(at, open))
+    if open == template.len() {
+      break
+    }
+    let close = template.find("\}", open) ?? -1
+    if close < 0 {
+      return Invalid("vault: the path {template} has a \{ without its \}")
+    }
+
+    let word = template.slice(open + 1, close)
+    let many = word.starts_with("+")
+    let name = many ? word.slice(1, word.len()) : word
+    let value = names[name] ?? ""
+    out.push(many ? several(name, value)? : one(name, value)?)
+    at = close + 1
+  }
+  out.join("")
+}
+
+// A name with / in it: "shop/db". One / at the end doesn't matter.
+fn several(what: String, value: String) -> String! {
+  let whole = value.ends_with("/") ? value.slice(0, value.len() - 1) : value
+  if not whole.contains("/") {
+    return one(what, whole)
+  }
+  var out: List[String] = []
+  for part in whole.split("/") {
+    out.push(one(what, part)?)
+  }
+  out.join("/")
+}
+
+// A name that is one part of a path.
+fn one(what: String, value: String) -> String! {
+  if value == "" {
+    return bad(what, "is missing, or empty")
+  }
+  if value.ends_with(".") {
+    return bad(what, value == "." or value == ".." ? "can't be {value}" : "can't end with a point: Vault wouldn't find it")
+  }
+  for i in 0..value.len() {
+    let b = value.byte(i)
+    if b == 47 {
+      return bad(what, "can't have a / in it")
+    }
+    if b < 32 or b == 127 {
+      return bad(what, "has a control character in it")
+    }
+  }
+  url.encode(value)
+}
+
+private fn bad(what: String, why: String) -> Error {
+  Invalid("vault: {what} {why}", {what: why})
+}

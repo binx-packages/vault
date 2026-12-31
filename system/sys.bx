@@ -1,0 +1,748 @@
+/*
+  sys: running a Vault: health, seal, mounts, policies, the audit log, and more.
+*/
+
+import base64
+import calls.client.{Client}
+import calls.request.{Request}
+import core.kinds.{AuditKind, AuthMethod, Capability, Engine, HashName, Method, PolicyKind, State}
+import core.names
+import secrets.engine.{Shelf}
+
+// How a server is doing.
+type Health {
+  state: State = kinds.Unknown
+  initialized: Bool = false
+  sealed: Bool = false
+  standby: Bool = false
+  performance_standby: Bool = false
+  version: String = ""
+  cluster_name: String = ""
+  cluster_id: String = ""
+  server_time_utc: Int = 0
+  enterprise: Bool = false
+
+  // Whether secrets can be read from it now.
+  fn is_ready(self) -> Bool {
+    self.state == kinds.Active or self.state == kinds.Standby or self.state == kinds.PerformanceStandby
+  }
+}
+
+private type HealthJson {
+  initialized: Bool = false
+  sealed: Bool = false
+  standby: Bool = false
+  performance_standby: Bool = false
+  version: String = ""
+  cluster_name: String = ""
+  cluster_id: String = ""
+  server_time_utc: Int = 0
+  enterprise: Bool = false
+  replication_dr_mode: String = ""
+  ha_connection_healthy: Bool? = none
+  removed_from_cluster: Bool = false
+}
+
+type SealStatus {
+  type: String = ""
+  initialized: Bool = false
+  sealed: Bool = false
+
+  // How many of the unseal keys it needs, of how many, and how many it has.
+  t: Int = 0
+  n: Int = 0
+  progress: Int = 0
+  nonce: String = ""
+  version: String = ""
+  build_date: String = ""
+  migration: Bool = false
+  cluster_name: String = ""
+  cluster_id: String = ""
+  storage_type: String = ""
+}
+
+type Leader {
+  ha_enabled: Bool = false
+  is_self: Bool = false
+  leader_address: String = ""
+  leader_cluster_address: String = ""
+  performance_standby: Bool = false
+}
+
+// A mount of secrets, or of a way to sign in.
+type Mount {
+  type: String = ""
+  description: String = ""
+  accessor: String = ""
+  uuid: String = ""
+  local: Bool = false
+  seal_wrap: Bool = false
+  external_entropy_access: Bool = false
+  options: Map[String, String]? = none
+  config: MountConfig? = none
+
+  // "deprecated", when Vault will lose it.
+  deprecation_status: String = ""
+}
+
+type MountConfig {
+  // In seconds. 0: as Vault has it.
+  default_lease_ttl: Int = 0
+  max_lease_ttl: Int = 0
+  force_no_cache: Bool = false
+  listing_visibility: String = ""
+  token_type: String = ""
+  passthrough_request_headers: List[String]? = none
+  allowed_response_headers: List[String]? = none
+  audit_non_hmac_request_keys: List[String]? = none
+  audit_non_hmac_response_keys: List[String]? = none
+}
+
+// A new mount. `kv("2")` for key/value secrets with versions.
+type NewMount {
+  type: String
+  description: String = ""
+  options: Map[String, String] = {}
+  local: Bool = false
+  seal_wrap: Bool = false
+  config: MountTuning = MountTuning()
+}
+
+// "1h". What's `none` stays as it is, or as Vault has it.
+type MountTuning {
+  default_lease_ttl: String? = none
+  max_lease_ttl: String? = none
+  description: String? = none
+  listing_visibility: String? = none
+  passthrough_request_headers: List[String]? = none
+  allowed_response_headers: List[String]? = none
+  audit_non_hmac_request_keys: List[String]? = none
+  audit_non_hmac_response_keys: List[String]? = none
+  token_type: String? = none
+}
+
+type Policy {
+  name: String = ""
+  policy: String = ""
+
+  // For Sentinel policies: "advisory", "soft-mandatory" or "hard-mandatory".
+  enforcement_level: String = ""
+  paths: List[String]? = none
+}
+
+type Audit {
+  type: String = ""
+  description: String = ""
+  path: String = ""
+  options: Map[String, String]? = none
+  local: Bool = false
+}
+
+type NewAudit {
+  type: AuditKind
+  description: String = ""
+  options: Map[String, String] = {}
+  local: Bool = false
+}
+
+// How a new Vault begins. For keys made by others, see `auto_unseal` in Vault.
+type InitRequest {
+  secret_shares: Int = 5
+  secret_threshold: Int = 3
+
+  // For keys that go straight to somebody's PGP key, in base64.
+  pgp_keys: List[String]? = none
+  root_token_pgp_key: String? = none
+  recovery_shares: Int? = none
+  recovery_threshold: Int? = none
+  recovery_pgp_keys: List[String]? = none
+}
+
+// The keys of a new Vault. They come once: without enough of them, nobody opens it
+// again.
+type InitKeys {
+  #[Sensitive]
+  keys: List[String] = []
+  #[Sensitive]
+  keys_base64: List[String] = []
+  #[Sensitive]
+  recovery_keys: List[String]? = none
+  #[Sensitive]
+  recovery_keys_base64: List[String]? = none
+  #[Sensitive]
+  root_token: String = ""
+}
+
+type RootGeneration {
+  nonce: String = ""
+  started: Bool = false
+  progress: Int = 0
+  required: Int = 0
+  complete: Bool = false
+
+  // Encoded with the one-time code that `begin` gave: `decode_root` reads it.
+  #[Sensitive]
+  encoded_root_token: String = ""
+  otp_length: Int = 0
+  #[Sensitive]
+  otp: String = ""
+}
+
+type RekeyStatus {
+  nonce: String = ""
+  started: Bool = false
+  t: Int = 0
+  n: Int = 0
+  progress: Int = 0
+  required: Int = 0
+  complete: Bool = false
+  #[Sensitive]
+  keys: List[String]? = none
+  #[Sensitive]
+  keys_base64: List[String]? = none
+}
+
+type RaftPeer {
+  node_id: String = ""
+  address: String = ""
+  leader: Bool = false
+  voter: Bool = false
+  protocol_version: String = ""
+}
+
+type RateLimit {
+  // Calls in `interval` seconds, for one client.
+  rate: Float
+  interval: Int = 1
+
+  // Where it counts: "" for everywhere, or a mount.
+  path: String = ""
+  role: String = ""
+  block_interval: Int = 0
+  inheritable: Bool = false
+}
+
+type Namespace {
+  id: String = ""
+  path: String = ""
+  custom_metadata: Map[String, String]? = none
+}
+
+type Plugin {
+  name: String = ""
+  type: String = ""
+  version: String = ""
+  builtin: Bool = false
+  sha256: String = ""
+}
+
+type Sys {
+  client: Client
+
+  // ================================================================ is it well?
+
+  // Without a token, and never a failure for a server that answers: its state says what
+  // it is.
+  fn health(self) -> Health! {
+    // Each state has its own status, most of them not good ones: 200 for all of them.
+    var r = self.client.without_token().request(kinds.Get, "sys/health")
+    for name in ["standbycode", "performancestandbycode", "drsecondarycode", "haunhealthycode", "sealedcode", "uninitcode", "removedcode"] {
+      r = r.query(name, "200")
+    }
+    let h: HealthJson = r.read_whole()
+    Health(
+      state_of(h),
+      h.initialized,
+      h.sealed,
+      h.standby,
+      h.performance_standby,
+      h.version,
+      h.cluster_name,
+      h.cluster_id,
+      h.server_time_utc,
+      h.enterprise
+    )
+  }
+
+  // Whether secrets can be read from it now, for a probe.
+  fn is_ready(self) -> Bool {
+    let h = self.health() catch _ {
+      return false
+    }
+    h.is_ready()
+  }
+
+  fn seal_status(self) -> SealStatus! {
+    self.client.without_token().request(kinds.Get, "sys/seal-status").read_whole()
+  }
+
+  // One of the unseal keys. Unsealed when `sealed` of the answer is false.
+  fn unseal(self, key: String) -> SealStatus! {
+    self.unseal_with(UnsealBody(key, false, false))
+  }
+
+  // Forgets the keys that were given until now.
+  fn reset_unseal(self) -> SealStatus! {
+    self.unseal_with(UnsealBody("", true, false))
+  }
+
+  private fn unseal_with(self, body: UnsealBody) -> SealStatus! {
+    let r = self.client.without_token().request(kinds.Post, "sys/unseal")
+    r.json(body).tries(1).read_whole()
+  }
+
+  // Closes Vault: nobody reads a secret until it's unsealed again.
+  fn seal(self) -> ! {
+    let _ = self.client.request(kinds.Post, "sys/seal").send()
+  }
+
+  fn leader(self) -> Leader! {
+    self.client.without_token().request(kinds.Get, "sys/leader").read_whole()
+  }
+
+  // The active server gives its place to another.
+  fn step_down(self) -> ! {
+    let _ = self.client.request(kinds.Post, "sys/step-down").send()
+  }
+
+  fn is_initialized(self) -> Bool! {
+    let a: Initialized = self.client.without_token().request(kinds.Get, "sys/init").read_whole()
+    a.initialized
+  }
+
+  // Starts a new Vault. Do it once, and give each key to another person.
+  fn initialize(self, request: InitRequest) -> InitKeys! {
+    self.client.without_token().request(kinds.Post, "sys/init").settings_json(request)?.tries(1).read_whole()
+  }
+
+  // ================================================================ mounts
+
+  fn mounts(self) -> Map[String, Mount]! {
+    self.client.request(kinds.Get, "sys/mounts").read()
+  }
+
+  // Mounts a secrets engine, "database" at "database".
+  fn mount(self, path: String, engine: Engine, mount: NewMount) -> ! {
+    var m = mount
+    m.type = engine.text()
+    self.write_open("sys/mounts/{names.several("the mount", path)?}", m)
+  }
+
+  // Key/value secrets with versions.
+  fn mount_kv(self, path: String, description: String) -> ! {
+    let m = NewMount("kv", description, {"version": "2"})
+    self.write_open("sys/mounts/{names.several("the mount", path)?}", m)
+  }
+
+  // Everything in it is gone.
+  fn unmount(self, path: String) -> ! {
+    let _ = self.client.request(kinds.Delete, "sys/mounts/{names.several("the mount", path)?}").send()
+  }
+
+  fn mount_info(self, path: String) -> Mount! {
+    self.client.request(kinds.Get, "sys/mounts/{names.several("the mount", path)?}").read()
+  }
+
+  fn tune(self, path: String, tuning: MountTuning) -> ! {
+    self.write_open("sys/mounts/{names.several("the mount", path)?}/tune", tuning)
+  }
+
+  fn tuning(self, path: String) -> MountConfig! {
+    self.client.request(kinds.Get, "sys/mounts/{names.several("the mount", path)?}/tune").read()
+  }
+
+  // Moves a mount to another path.
+  fn move_mount(self, from: String, to: String) -> ! {
+    let _ = self.client.request(kinds.Post, "sys/remount").open_json(Remount(from, to)).send()
+  }
+
+  // ================================================================ ways to sign in
+
+  fn auths(self) -> Map[String, Mount]! {
+    self.client.request(kinds.Get, "sys/auth").read()
+  }
+
+  fn enable_auth(self, path: String, method: AuthMethod, mount: NewMount) -> ! {
+    var m = mount
+    m.type = method.text()
+    self.write_open("sys/auth/{names.several("the mount", path)?}", m)
+  }
+
+  // Everybody who signed in there is out.
+  fn disable_auth(self, path: String) -> ! {
+    let _ = self.client.request(kinds.Delete, "sys/auth/{names.several("the mount", path)?}").send()
+  }
+
+  fn tune_auth(self, path: String, tuning: MountTuning) -> ! {
+    self.write_open("sys/auth/{names.several("the mount", path)?}/tune", tuning)
+  }
+
+  // ================================================================ policies
+
+  fn policies(self, kind: PolicyKind) -> List[String]! {
+    self.client.request(kinds.Get, "sys/policies/{kind.text()}").names()
+  }
+
+  fn policy(self, name: String) -> Policy! {
+    self.policy_of(kinds.Acl, name)
+  }
+
+  fn policy_of(self, kind: PolicyKind, name: String) -> Policy! {
+    self.policy_request(kinds.Get, kind, name)?.read()
+  }
+
+  /*
+    Writes the rules of a policy, in Vault's own language:
+
+      sys.set_policy("orders", 'path "database/creds/orders" { capabilities = ["read"] }')
+  */
+  fn set_policy(self, name: String, policy: String) -> ! {
+    self.set_policy_of(kinds.Acl, name, NewPolicy(policy))
+  }
+
+  // Policies of Sentinel (Vault Enterprise) with their paths and their level.
+  fn set_policy_of(self, kind: PolicyKind, name: String, policy: NewPolicy) -> ! {
+    let _ = self.policy_request(kinds.Post, kind, name)?.open_json(policy).safe_to_repeat().send()
+  }
+
+  fn delete_policy(self, name: String) -> ! {
+    let _ = self.policy_request(kinds.Delete, kinds.Acl, name)?.send()
+  }
+
+  private fn policy_request(self, method: Method, kind: PolicyKind, name: String) -> Request! {
+    Shelf(self.client, "sys/policies/{kind.text()}", "the policy").at(method, name)
+  }
+
+  // What this token may do with a path.
+  fn capabilities(self, path: String) -> List[Capability]! {
+    let r = self.client.request(kinds.Post, "sys/capabilities-self").open_json(Paths([path])).safe_to_repeat()
+    let map: Map[String, List[String]] = r.read()
+    capabilities_of(map, path)
+  }
+
+  // What another token may do.
+  fn capabilities_of_token(self, token: String, path: String) -> List[Capability]! {
+    let r = self.client.request(kinds.Post, "sys/capabilities").json(TokenPaths(token, [path])).safe_to_repeat()
+    let map: Map[String, List[String]] = r.read()
+    capabilities_of(map, path)
+  }
+
+  // ================================================================ the audit log
+
+  fn audits(self) -> Map[String, Audit]! {
+    self.client.request(kinds.Get, "sys/audit").read()
+  }
+
+  fn enable_audit(self, path: String, audit: NewAudit) -> ! {
+    self.write_open("sys/audit/{names.several("the path", path)?}", audit)
+  }
+
+  fn disable_audit(self, path: String) -> ! {
+    let _ = self.client.request(kinds.Delete, "sys/audit/{names.several("the path", path)?}").send()
+  }
+
+  // The hash that the audit log has for a value: to look for it there.
+  fn audit_hash(self, path: String, input: String) -> String! {
+    let r = self.client.request(kinds.Post, "sys/audit-hash/{names.several("the path", path)?}")
+    let a: Hashed = r.json(HashInput(input)).safe_to_repeat().read()
+    a.hash
+  }
+
+  // ================================================================ small tools
+
+  // Bytes that nobody can guess. `source`: "platform", "seal" or "all".
+  fn random(self, count: Int, source: String) -> Bytes! {
+    let word = names.one("the source", source == "" ? "platform" : source)
+    let a: RandomBytes = self.client.request(kinds.Post, "sys/tools/random/{word}/{count}").safe_to_repeat().read()
+    match base64.decode(a.random_bytes) {
+      some(b) -> b
+      none -> Failed("vault: the answer isn't base64, as it should be")
+    }
+  }
+
+  fn hash(self, data: Bytes, hash: HashName) -> String! {
+    let a: Sum = self.client.request(kinds.Post, "sys/tools/hash").json(ToolInput(base64.encode(data), hash, "hex")).safe_to_repeat().read()
+    a.sum
+  }
+
+  // ================================================================ keys and root
+
+  // Changes the unseal keys: `start_rekey`, then `rekey` with the old ones.
+  fn start_rekey(self, shares: Int, threshold: Int) -> RekeyStatus! {
+    let body = RekeyBody(shares, threshold)
+    self.client.without_token().request(kinds.Post, "sys/rekey/init").json(body).tries(1).read_whole()
+  }
+
+  fn rekey(self, key: String, nonce: String) -> RekeyStatus! {
+    let r = self.client.without_token().request(kinds.Post, "sys/rekey/update")
+    r.json(KeyAndNonce(key, nonce)).tries(1).read_whole()
+  }
+
+  fn rekey_status(self) -> RekeyStatus! {
+    self.client.without_token().request(kinds.Get, "sys/rekey/init").read_whole()
+  }
+
+  fn stop_rekey(self) -> ! {
+    let _ = self.client.without_token().request(kinds.Delete, "sys/rekey/init").send()
+  }
+
+  // A new encryption key for what's written from now on.
+  fn rotate(self) -> ! {
+    let _ = self.client.request(kinds.Post, "sys/rotate").send()
+  }
+
+  fn root_generation(self) -> RootGeneration! {
+    self.client.without_token().request(kinds.Get, "sys/generate-root/attempt").read_whole()
+  }
+
+  // Begins a new root token, for when nobody has one. `otp` of the answer decodes it.
+  fn start_root(self) -> RootGeneration! {
+    self.client.without_token().request(kinds.Post, "sys/generate-root/attempt").open_json(Empty()).tries(1).read_whole()
+  }
+
+  fn give_root_key(self, key: String, nonce: String) -> RootGeneration! {
+    let r = self.client.without_token().request(kinds.Post, "sys/generate-root/update")
+    r.json(KeyAndNonce(key, nonce)).tries(1).read_whole()
+  }
+
+  fn stop_root(self) -> ! {
+    let _ = self.client.without_token().request(kinds.Delete, "sys/generate-root/attempt").send()
+  }
+
+  // The root token that came, with the code that `start_root` gave.
+  fn decode_root(self, encoded: String, otp: String) -> String! {
+    let bytes = base64.decode(encoded) ?? "".to_bytes()
+    var out: List[Byte] = []
+    if bytes.len() == otp.len() {
+      for i in 0..bytes.len() {
+        out.push(bytes.byte(i) ^ otp.byte(i))
+      }
+    }
+    let token = out.to_bytes().to_string() ?? ""
+    if token == "" {
+      return Invalid("vault: the code isn't the one of this token")
+    }
+    token
+  }
+
+  // ================================================================ Raft storage
+
+  fn raft_peers(self) -> List[RaftPeer]! {
+    let a: RaftConfig = self.client.request(kinds.Get, "sys/storage/raft/configuration").read()
+    a.config.servers
+  }
+
+  fn remove_raft_peer(self, server_id: String) -> ! {
+    let _ = self.client.request(kinds.Post, "sys/storage/raft/remove-peer").open_json(ServerId(server_id)).send()
+  }
+
+  /*
+    All of Vault's data, encrypted, in a file: a backup. Whoever has it and the unseal keys
+    has every secret.
+  */
+  fn save_snapshot(self, path: String) -> ! {
+    self.client.request(kinds.Get, "sys/storage/raft/snapshot").save(path)
+  }
+
+  // Puts a snapshot back: what was written after it is lost.
+  fn restore_snapshot(self, snapshot: Bytes) -> ! {
+    let r = self.client.request(kinds.Post, "sys/storage/raft/snapshot")
+    let _ = r.bytes(snapshot, "application/gzip").timeout(600_000).tries(1).send()
+  }
+
+  // ================================================================ rate limits, namespaces, plugins
+
+  fn set_rate_limit(self, name: String, limit: RateLimit) -> ! {
+    let _ = self.quota(kinds.Post, name)?.open_json(limit).safe_to_repeat().send()
+  }
+
+  fn rate_limit(self, name: String) -> RateLimit! {
+    self.quota(kinds.Get, name)?.read()
+  }
+
+  fn delete_rate_limit(self, name: String) -> ! {
+    let _ = self.quota(kinds.Delete, name)?.send()
+  }
+
+  fn rate_limits(self) -> List[String]! {
+    self.client.request(kinds.Get, "sys/quotas/rate-limit").names()
+  }
+
+  private fn quota(self, method: Method, name: String) -> Request! {
+    Shelf(self.client, "sys/quotas/rate-limit", "the limit").at(method, name)
+  }
+
+  // In Vault Enterprise and OpenBao.
+  fn namespaces(self) -> List[String]! {
+    self.client.request(kinds.Get, "sys/namespaces").names()
+  }
+
+  fn create_namespace(self, path: String, custom_metadata: Map[String, String]) -> Namespace! {
+    let r = self.client.request(kinds.Post, "sys/namespaces/{names.several("the namespace", path)?}")
+    r.open_json(NewNamespace(custom_metadata)).read()
+  }
+
+  // Everything in it is gone.
+  fn delete_namespace(self, path: String) -> ! {
+    let _ = self.client.request(kinds.Delete, "sys/namespaces/{names.several("the namespace", path)?}").send()
+  }
+
+  fn plugins(self, kind: String) -> List[Plugin]! {
+    let a: Plugins = self.client.request(kinds.Get, "sys/plugins/catalog").read()
+    a.detailed.filter(fn(p) => kind == "" or p.type == kind)
+  }
+
+  // Starts a plugin again, by its mount or by its name.
+  fn reload_plugin(self, plugin: String) -> ! {
+    let r = self.client.request(kinds.Post, "sys/plugins/reload/backend")
+    let _ = r.open_json(PluginReload(plugin)).send()
+  }
+
+  // ================================================================ more
+
+  // Counters of tokens, entities and requests, as a type of yours.
+  fn counters[T](self, what: String) -> T! {
+    self.client.request(kinds.Get, "sys/internal/counters/{names.one("the counter", what)?}").read()
+  }
+
+  // The metrics in the Prometheus format.
+  fn metrics(self) -> String! {
+    self.client.request(kinds.Get, "sys/metrics").query("format", "prometheus").raw_text()
+  }
+
+  // Any other path of sys, "host-info", as a type of yours. To write one, use
+  // `client.at(...)`.
+  fn read[T](self, path: String) -> T! {
+    self.client.at(kinds.Get, "sys/{path}")?.read()
+  }
+
+  private fn write_open[T](self, path: String, value: T) -> ! {
+    let _ = self.client.request(kinds.Post, path).open_settings(value)?.safe_to_repeat().send()
+  }
+}
+
+// What a server is doing, from what it says.
+private fn state_of(h: HealthJson) -> State {
+  if h.removed_from_cluster {
+    return kinds.Removed
+  }
+  if not h.initialized {
+    return kinds.Uninitialized
+  }
+  if h.sealed {
+    return kinds.Sealed
+  }
+  if h.replication_dr_mode == "secondary" {
+    return kinds.DisasterSecondary
+  }
+  if h.standby and not (h.ha_connection_healthy ?? true) {
+    return kinds.CutOff
+  }
+  if h.performance_standby {
+    return kinds.PerformanceStandby
+  }
+  h.standby ? kinds.Standby : kinds.Active
+}
+
+private fn capabilities_of(map: Map[String, List[String]], path: String) -> List[Capability]! {
+  let words = map[path] ?? map["capabilities"] ?? []
+  var out: List[Capability] = []
+  for w in words {
+    match Capability.from(w) {
+      ok(c) -> out.push(c)
+      err(_) -> return Failed("vault: an ability that isn't known: {w}")
+    }
+  }
+  out
+}
+
+private type Initialized {
+  initialized: Bool = false
+}
+
+private type UnsealBody {
+  key: String
+  reset: Bool
+  migrate: Bool
+}
+
+private type Remount {
+  from: String
+  to: String
+}
+
+type NewPolicy {
+  policy: String
+  enforcement_level: String? = none
+  paths: List[String]? = none
+}
+
+private type Paths {
+  paths: List[String]
+}
+
+private type TokenPaths {
+  #[Sensitive]
+  token: String
+  paths: List[String]
+}
+
+private type HashInput {
+  #[Sensitive]
+  input: String
+}
+
+private type Hashed {
+  hash: String = ""
+}
+
+private type RandomBytes {
+  random_bytes: String = ""
+}
+
+private type ToolInput {
+  input: String
+  algorithm: HashName
+  format: String
+}
+
+private type Sum {
+  sum: String = ""
+}
+
+private type RekeyBody {
+  secret_shares: Int
+  secret_threshold: Int
+}
+
+private type KeyAndNonce {
+  #[Sensitive]
+  key: String
+  nonce: String
+}
+
+private type Empty {}
+
+private type RaftConfig {
+  config: RaftServers = RaftServers()
+}
+
+private type RaftServers {
+  servers: List[RaftPeer] = []
+}
+
+private type ServerId {
+  server_id: String
+}
+
+private type NewNamespace {
+  custom_metadata: Map[String, String]
+}
+
+private type Plugins {
+  detailed: List[Plugin] = []
+}
+
+private type PluginReload {
+  plugin: String
+}

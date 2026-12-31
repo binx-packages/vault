@@ -1,0 +1,241 @@
+// Addresses, names, files and failures, before anything is sent.
+
+import core.addresses
+import core.files
+import core.names
+import core.problems
+import env
+import fs
+import http
+import tests.pretend
+import vault
+
+// ================================================================ addresses
+
+fn test_an_address() -> ! {
+  let _ = pretend.clean()
+  assert_eq(addresses.read("https://Vault.example.qc.ca:8200/", false)?.base, "https://vault.example.qc.ca:8200")
+  assert_eq(addresses.read("https://vault.example.qc.ca:443", false)?.base, "https://vault.example.qc.ca")
+  assert_eq(addresses.read("https://proxy.example.qc.ca/vault/", false)?.base, "https://proxy.example.qc.ca/vault")
+  assert_eq(addresses.read("http://127.0.0.1:8200", false)?.base, "http://127.0.0.1:8200")
+  assert_eq(addresses.read("http://[::1]:80", true)?.base, "http://[::1]")
+  let p = addresses.read("unix:///run/vault/agent.sock", false)
+  assert_eq(p.socket, "/run/vault/agent.sock")
+  assert_eq(p.base, "http://localhost")
+}
+
+fn refused(address: String) -> String {
+  pretend.failure(addresses.read(address, false)).message
+}
+
+fn test_strange_addresses() -> ! {
+  let _ = pretend.clean()
+  for a in [
+    "vault.example.qc.ca",
+    "ftp://vault.example.qc.ca",
+    "",
+    "https://",
+    "https://vault.example.qc.ca\\@evil.example",
+    "https://user:word@vault.example.qc.ca",
+    "https://vault.example.qc.ca/a b",
+    "https://vault.example.qc.ca/a\nb",
+    "https://vault.example.qc.ca/../x",
+    "https://vault.example.qc.ca/?x",
+    "https://vault.example.qc.ca/#x",
+    "unix://relative.sock",
+    "unix:///a\0b"
+  ] {
+    assert(pretend.kind_of(pretend.failure(addresses.read(a, true))) == "Invalid", "{a} was taken")
+  }
+}
+
+fn test_plain_http_goes_only_to_this_computer() -> ! {
+  let _ = pretend.clean()
+  pretend.assert_has(refused("http://vault.example.qc.ca:8200"), "Settings(plain_http: true)")
+  assert_eq(addresses.read("http://vault.example.qc.ca:8200", true)?.base, "http://vault.example.qc.ca:8200")
+
+  // A name that only looks like this computer.
+  pretend.assert_has(refused("http://localhost.evil.example"), "plain_http")
+  pretend.assert_has(refused("http://127.0.0.1.evil.example"), "plain_http")
+}
+
+fn test_a_proxy_is_another_computer() -> ! {
+  let _ = pretend.clean()
+  env.set("NO_PROXY", "example.qc.ca")
+  env.set("no_proxy", "example.qc.ca")
+  pretend.assert_has(refused("http://127.0.0.1:8200"), "NO_PROXY")
+  for ok in ["127.0.0.1", "a, 127.0.0.1", "*"] {
+    env.set("NO_PROXY", ok)
+    assert(addresses.read("http://127.0.0.1:8200", false)?.base != "")
+  }
+  env.set("NO_PROXY", ".example.qc.ca")
+  assert(not addresses.is_proxied("vault.example.qc.ca"))
+  assert(addresses.is_proxied("vault.other.example"))
+  env.set("HTTP_PROXY", "")
+  env.set("http_proxy", "")
+  assert(not addresses.is_proxied("vault.other.example"))
+}
+
+// ================================================================ redirects
+
+fn follow(to: String, allowed: List[String]) -> String {
+  match addresses.follow("https://vault.example.qc.ca:8200/v1/a", to, allowed, false) {
+    ok(there) -> there
+    err(e) -> e.message
+  }
+}
+
+fn test_redirects() -> ! {
+  let _ = pretend.clean()
+  let here = "https://vault.example.qc.ca:8200"
+  assert_eq(follow("/v1/b", []), "{here}/v1/b")
+  assert_eq(follow("{here}/v1/b?x=1", []), "{here}/v1/b?x=1")
+  let other = "https://vault-2.example.qc.ca:8200"
+  pretend.assert_has(follow("{other}/v1/b", []), "Settings(redirect_to: [\"{other}\"])")
+  assert_eq(follow("{other}/v1/b", ["{other}/"]), "{other}/v1/b")
+}
+
+fn test_redirects_that_steal() -> ! {
+  let _ = pretend.clean()
+  let ours = ["https://vault-2.example.qc.ca:8200"]
+  pretend.assert_has(follow("http://vault.example.qc.ca:8200/v1/a", ours), "could read the token")
+  for to in [
+    "//evil.example/v1/a",
+    "https://evil.example/v1/a",
+    "https://vault.example.qc.ca:8200@evil.example/v1/a",
+    "https://vault.example.qc.ca:8200\\@evil.example/",
+    "https://vault.example.qc.ca:8200.evil.example/v1/a",
+    "https://vault.example.qc.ca/v1/a",
+    "/v1/a\r\nX: y",
+    "evil"
+  ] {
+    let got: String! = addresses.follow("https://vault.example.qc.ca:8200/v1/a", to, ours, false)
+    assert(pretend.kind_of(pretend.failure(got)) != "Failed", "{to} was followed")
+  }
+
+  // From plain http on this computer, not to plain http on another.
+  let out: String! = addresses.follow("http://127.0.0.1:8200/v1/a", "http://10.0.0.7:8200/v1/a", ["http://10.0.0.7:8200"], false)
+  pretend.assert_has(pretend.failure(out).message, "plain_http")
+}
+
+// ================================================================ names
+
+fn test_paths() -> ! {
+  assert_eq(vault.path('database/creds/{role}', {"role": "orders"})?, "database/creds/orders")
+  assert_eq(vault.path('{+mount}/data/{+name}', {"mount": "kv/shop", "name": "shop/db é/"})?, "kv/shop/data/shop/db%20%C3%A9")
+  assert_eq(vault.path("sys/seal", {})?, "sys/seal")
+  assert_eq(vault.path('{a}{b}', {"a": "x", "b": "?#%"})?, "x%3F%23%25")
+}
+
+fn test_names_that_lead_somewhere_else() {
+  for bad in ["", ".", "..", "a/b", "../sys", "a.", "a\nb", "a\0", "\u{7f}"] {
+    assert(pretend.kind_of(pretend.failure(names.one("the role", bad))) == "Invalid", "{bad} was taken")
+    let e = pretend.failure(vault.path('database/creds/{role}', {"role": bad}))
+    assert_eq(pretend.kind_of(e), "Invalid")
+    assert(e.fields.has("role"))
+  }
+  for bad in ["", "/", "a//b", "a/../b", "../a", "a/..", "/a", "a/./b", "a//", "a/\r/b"] {
+    assert(pretend.kind_of(pretend.failure(names.several("the name", bad))) == "Invalid", "{bad} was taken")
+  }
+  assert_eq(pretend.kind_of(pretend.failure(vault.path('a/{x', {"x": "y"}))), "Invalid")
+}
+
+// ================================================================ files
+
+fn test_files() -> ! {
+  let home = pretend.clean()
+  let path = "{home}/token"
+  fs.write(path, "abc")
+  assert_eq(files.read_limited(path, "the token", 3)?, "abc")
+  pretend.assert_has(pretend.failure(files.read_limited(path, "the token", 2)).message, "larger than 2 bytes")
+  pretend.assert_has(pretend.failure(files.read_limited(home, "the token", 10)).message, "isn't a file")
+  assert_eq(pretend.kind_of(pretend.failure(files.read_limited("{home}/no", "the token", 10))), "NotFound")
+  fs.write_bytes("{home}/raw", Bytes.from_list([200]) ?? "".to_bytes())
+  pretend.assert_has(pretend.failure(files.read_limited("{home}/raw", "the token", 10)).message, "isn't text")
+  fs.set_permissions(path, "000")
+  assert_eq(pretend.kind_of(pretend.failure(files.read_limited(path, "the token", 10))), "Forbidden")
+
+  // One that never ends isn't read at all.
+  pretend.assert_has(pretend.failure(files.read_limited("/dev/zero", "the token", 10)).message, "isn't a file")
+}
+
+// ================================================================ failures
+
+fn problem(status: Int, body: String) -> Error {
+  problems.of("secret/data/shop", http.text(body).status(status), ["hvs.secret-one"])
+}
+
+fn kind(status: Int, body: String) -> String {
+  pretend.kind_of(problem(status, body))
+}
+
+fn test_kinds() {
+  assert_eq(kind(400, '{"errors":["missing client token"]}'), "Unauthorized")
+  assert_eq(kind(400, '{"errors":["check-and-set parameter did not match the current version"]}'), "Conflict")
+  assert_eq(kind(400, '{"errors":["path is already in use at shop/"]}'), "Conflict")
+  assert_eq(kind(400, '{"errors":["no"]}'), "Invalid")
+  assert_eq(kind(401, ""), "Unauthorized")
+  assert_eq(kind(403, '{"errors":["permission denied"]}'), "Forbidden")
+  assert_eq(kind(403, '{"errors":["2 errors occurred: permission denied, invalid token"]}'), "Unauthorized")
+  assert_eq(kind(404, '{"errors":[]}'), "NotFound")
+  assert_eq(kind(405, ""), "Invalid")
+  assert_eq(kind(409, ""), "Conflict")
+  assert_eq(kind(412, ""), "Unavailable")
+  assert_eq(kind(429, ""), "Unavailable")
+  assert_eq(kind(473, ""), "Invalid")
+  assert_eq(kind(500, ""), "Unavailable")
+  assert_eq(kind(501, ""), "Failed")
+  assert_eq(kind(503, '{"errors":["Vault is sealed"]}'), "Unavailable")
+  assert_eq(kind(302, ""), "Failed")
+}
+
+fn test_what_a_failure_says() {
+  let e = problem(403, '{"errors":["no", "", 7, "for you"], "warnings":["look"]}')
+  assert_eq(e.message, "vault: secret/data/shop: no; for you; look (403)")
+  assert_eq(e.fields["status"] ?? "", "403")
+  assert_eq(problem(503, "").fields["not_done"] ?? "", "yes")
+  assert(not problem(500, "").fields.has("not_done"))
+  assert(vault.token_ended(problem(403, '{"errors":["bad token"]}')))
+  assert(vault.was_opened(problem(400, '{"errors":["wrapping token is not valid or does not exist"]}')))
+  assert(not vault.was_opened(e))
+
+  // A page of a proxy says nothing, and a text of one line does.
+  pretend.assert_has(problem(502, "<html>big page</html>").message, "status 502")
+  pretend.assert_has(problem(502, "upstream is away\r\n").message, "upstream is away (502)")
+  let long = problem(400, '{"errors":["' + "é".repeat(2_000) + '"]}').message
+  assert(long.len() < 1_100)
+  pretend.assert_has(long, "é...")
+  let slow = problems.of("a", http.text("").status(429).with_header("Retry-After", "2"), [])
+  assert_eq(slow.fields["retry_ms"] ?? "", "2000")
+}
+
+fn test_a_deleted_version() {
+  let gone = problem(404, '{"data":{"data":null,"metadata":{"deletion_time":"2026-12-01T10:00:00Z","destroyed":false}}}')
+  assert(vault.is_deleted(gone))
+  assert_eq(gone.fields["deleted"] ?? "", "2026-12-01T10:00:00Z")
+  let destroyed = problem(404, '{"data":{"data":null,"metadata":{"deletion_time":"","destroyed":true}}}')
+  assert(vault.is_deleted(destroyed))
+  assert_eq(destroyed.fields["destroyed"] ?? "", "true")
+  assert(not vault.is_deleted(problem(404, '{"errors":[]}')))
+  assert(not vault.is_deleted(problem(404, '{"data":{}}')))
+}
+
+fn test_secrets_stay_out() {
+  let e = problem(400, '{"errors":["you sent hvs.secret-one"]}')
+  pretend.assert_lacks(e.message, "secret-one")
+  pretend.assert_has(e.message, "[hidden]")
+
+  // One inside another, one with quotes, and one that Go wrote in its own way.
+  let odd = "a\"b<c>&d"
+  let text = problems.clean('abcdef abc a\\"b<c>&d a\\"b\\u003cc\\u003e\\u0026d', ["abcd", "abcdef", odd, "ab"])
+  pretend.assert_lacks(text, "b<c>")
+  pretend.assert_lacks(text, "u003c")
+  assert_eq(text.slice(0, 13), "[hidden] abc ")
+}
+
+fn test_no_answer() {
+  let e = problems.no_answer("a/b", Unavailable("could not connect to vault: hvs.secret-one"), ["hvs.secret-one"])
+  assert_eq(e.fields["not_done"] ?? "", "yes")
+  assert_eq(e.message, "vault: a/b: no answer to use: could not connect to vault: [hidden]")
+  assert(not problems.no_answer("a/b", Unavailable("it took too long"), []).fields.has("not_done"))
+}

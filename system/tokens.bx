@@ -1,0 +1,182 @@
+/*
+  tokens: making tokens for others, looking at them, and taking them back.
+*/
+
+import calls.answer.{Answer, Auth, Wrapped}
+import calls.client.{Client}
+import calls.request.{Request}
+import core.kinds
+import secrets.engine.{Shelf}
+
+// What a new token has. What's `none` is as Vault has it.
+type NewToken {
+  policies: List[String]? = none
+
+  // "1h".
+  ttl: String? = none
+  explicit_max_ttl: String? = none
+
+  // It's renewed for ever, this much each time.
+  period: String? = none
+  num_uses: Int? = none
+  renewable: Bool? = none
+  display_name: String? = none
+  meta: Map[String, String]? = none
+  no_parent: Bool? = none
+  no_default_policy: Bool? = none
+
+  // "service" or "batch".
+  type: String? = none
+}
+
+type TokenInfo {
+  accessor: String = ""
+  display_name: String = ""
+  policies: List[String] = []
+  identity_policies: List[String]? = none
+  path: String = ""
+  entity_id: String = ""
+  meta: Map[String, String]? = none
+  creation_time: Int = 0
+  creation_ttl: Int = 0
+  expire_time: String? = none
+  explicit_max_ttl: Int = 0
+  num_uses: Int = 0
+  orphan: Bool = false
+  renewable: Bool = false
+
+  // Seconds left. 0: for ever.
+  ttl: Int = 0
+  type: String = ""
+}
+
+// What tokens of a role may have.
+type TokenRole {
+  allowed_policies: List[String]? = none
+  disallowed_policies: List[String]? = none
+  orphan: Bool? = none
+  renewable: Bool? = none
+  path_suffix: String? = none
+  token_period: String? = none
+  token_explicit_max_ttl: String? = none
+  token_num_uses: Int? = none
+  token_type: String? = none
+}
+
+private type TokenOf {
+  #[Sensitive]
+  token: String
+}
+
+private type Renewal {
+  #[Sensitive]
+  token: String
+  increment: Int
+}
+
+private type AccessorOf {
+  accessor: String
+}
+
+type Tokens {
+  client: Client
+
+  // ================================================================ new ones
+
+  fn create(self, new: NewToken) -> Auth! {
+    auth_of(self.new_request("auth/token/create", new)?.send()?)
+  }
+
+  // One that lives on when the token that made it ends.
+  fn create_orphan(self, new: NewToken) -> Auth! {
+    auth_of(self.new_request("auth/token/create-orphan", new)?.send()?)
+  }
+
+  fn create_with_role(self, role: String, new: NewToken) -> Auth! {
+    let r = Shelf(self.client, "auth/token/create", "the role").at(kinds.Post, role)
+    auth_of(r.settings_json(new)?.send()?)
+  }
+
+  // The best way to give a token to somebody else: the answer opens once.
+  fn create_wrapped(self, new: NewToken, seconds: Int) -> Wrapped! {
+    self.new_request("auth/token/create", new)?.wrapped(seconds)
+  }
+
+  private fn new_request(self, path: String, new: NewToken) -> Request! {
+    self.client.request(kinds.Post, path).settings_json(new)
+  }
+
+  // ================================================================ this one
+
+  fn myself(self) -> TokenInfo! {
+    self.client.request(kinds.Get, "auth/token/lookup-self").read()
+  }
+
+  // ================================================================ others
+
+  fn look_up(self, token: String) -> TokenInfo! {
+    self.client.request(kinds.Post, "auth/token/lookup").json(TokenOf(token)).safe_to_repeat().read()
+  }
+
+  fn renew(self, token: String, seconds: Int) -> Auth! {
+    auth_of(self.client.request(kinds.Post, "auth/token/renew").json(Renewal(token, seconds)).safe_to_repeat().send()?)
+  }
+
+  // Ends a token, with every token and lease that it made.
+  fn revoke(self, token: String) -> ! {
+    let _ = self.client.request(kinds.Post, "auth/token/revoke").json(TokenOf(token)).safe_to_repeat().send()
+  }
+
+  // Ends a token, and leaves those that it made.
+  fn revoke_alone(self, token: String) -> ! {
+    let _ = self.client.request(kinds.Post, "auth/token/revoke-orphan").json(TokenOf(token)).safe_to_repeat().send()
+  }
+
+  // The same by the accessor, which can be kept and logged: it can't be used as a token.
+  fn look_up_accessor(self, accessor: String) -> TokenInfo! {
+    self.client.request(kinds.Post, "auth/token/lookup-accessor").open_json(AccessorOf(accessor)).safe_to_repeat().read()
+  }
+
+  fn revoke_accessor(self, accessor: String) -> ! {
+    let _ = self.client.request(kinds.Post, "auth/token/revoke-accessor").open_json(AccessorOf(accessor)).safe_to_repeat().send()
+  }
+
+  // Every token's accessor.
+  fn accessors(self) -> List[String]! {
+    self.client.request(kinds.Get, "auth/token/accessors").names()
+  }
+
+  // Cleans up what ended.
+  fn tidy(self) -> ! {
+    let _ = self.client.request(kinds.Post, "auth/token/tidy").send()
+  }
+
+  // ================================================================ roles
+
+  fn role(self, name: String) -> TokenRole! {
+    self.roles_shelf().get(name)
+  }
+
+  fn set_role(self, name: String, role: TokenRole) -> ! {
+    self.roles_shelf().set(name, role)
+  }
+
+  fn delete_role(self, name: String) -> ! {
+    self.roles_shelf().delete(name)
+  }
+
+  fn roles(self) -> List[String]! {
+    self.roles_shelf().list()
+  }
+
+  private fn roles_shelf(self) -> Shelf {
+    Shelf(self.client, "auth/token/roles", "the role")
+  }
+}
+
+private fn auth_of(a: Answer) -> Auth! {
+  match a.auth {
+    some(auth) -> auth
+    none -> Failed("vault: the answer has no token in it")
+  }
+}

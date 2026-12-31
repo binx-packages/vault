@@ -1,0 +1,246 @@
+/*
+  auth_mount: running a way to sign in: its settings, its roles, its users. Signing in
+  itself is in signin/.
+*/
+
+import calls.answer.{Answer, Wrapped}
+import calls.client.{Client}
+import core.kinds.{AuthMethod}
+import secrets.engine.{Shelf}
+
+// The rules that tokens of every way to sign in have. What's `none` stays as it is, or
+// as Vault has it.
+type TokenRules {
+  token_policies: List[String]? = none
+  token_ttl: String? = none
+  token_max_ttl: String? = none
+  token_period: String? = none
+  token_explicit_max_ttl: String? = none
+  token_num_uses: Int? = none
+  token_bound_cidrs: List[String]? = none
+  token_no_default_policy: Bool? = none
+  token_type: String? = none
+}
+
+// A program of AppRole.
+type AppRoleRole {
+  token_policies: List[String]? = none
+  token_ttl: String? = none
+  token_max_ttl: String? = none
+  token_period: String? = none
+  token_num_uses: Int? = none
+  token_type: String? = none
+  token_bound_cidrs: List[String]? = none
+  bind_secret_id: Bool? = none
+
+  // How many sign-ins a secret id is good for, and for how long.
+  secret_id_num_uses: Int? = none
+  secret_id_ttl: String? = none
+  secret_id_bound_cidrs: List[String]? = none
+}
+
+type SecretId {
+  #[Sensitive]
+  secret_id: String = ""
+
+  // Names it without opening anything.
+  secret_id_accessor: String = ""
+  secret_id_ttl: Int = 0
+  secret_id_num_uses: Int = 0
+}
+
+type SecretIdRequest {
+  metadata: String? = none
+  cidr_list: List[String]? = none
+  token_bound_cidrs: List[String]? = none
+  num_uses: Int? = none
+  ttl: String? = none
+}
+
+private type RoleId {
+  role_id: String = ""
+}
+
+private type OnlySecretId {
+  #[Sensitive]
+  secret_id: String
+}
+
+private type OnlyAccessor {
+  secret_id_accessor: String
+}
+
+private type OwnSecretId {
+  #[Sensitive]
+  secret_id: String
+  metadata: String?
+  cidr_list: List[String]?
+  token_bound_cidrs: List[String]?
+  num_uses: Int?
+  ttl: String?
+}
+
+private type PasswordOnly {
+  #[Sensitive]
+  password: String
+}
+
+type AuthMount {
+  client: Client
+  method: AuthMethod
+
+  // Where it's mounted: "approle".
+  mount: String
+
+  // ================================================================ any of them
+
+  // The settings of the method, as a type of yours: each has its own.
+  fn config[T](self) -> T! {
+    self.client.at(kinds.Get, "auth/{self.mount}/config")?.read()
+  }
+
+  // Any value with the fields that the method has. Fields that are `none` stay as they
+  // are.
+  fn set_config[T](self, value: T) -> ! {
+    let _ = self.client.at(kinds.Post, "auth/{self.mount}/config")?.settings_json(value)?.send()
+  }
+
+  // A role of the method: its `role/` or, for certificates, its `certs/`.
+  fn role[T](self, name: String) -> T! {
+    self.roles_shelf().get(name)
+  }
+
+  fn set_role[T](self, name: String, role: T) -> ! {
+    self.roles_shelf().set(name, role)
+  }
+
+  fn delete_role(self, name: String) -> ! {
+    self.roles_shelf().delete(name)
+  }
+
+  fn roles(self) -> List[String]! {
+    self.roles_shelf().list()
+  }
+
+  private fn roles_shelf(self) -> Shelf {
+    let part = self.method == kinds.CertAuth ? "certs" : "role"
+    Shelf(self.client, "auth/{self.mount}/{part}", "the role")
+  }
+
+  // Users of userpass and LDAP, and groups of LDAP: any value with their fields.
+  fn user[T](self, name: String) -> T! {
+    self.shelf("users", "the user").get(name)
+  }
+
+  fn set_user[T](self, name: String, value: T) -> ! {
+    self.shelf("users", "the user").set(name, value)
+  }
+
+  // A new user of userpass, with a password and policies.
+  fn create_user(self, name: String, password: String, rules: TokenRules) -> ! {
+    let r = self.shelf("users", "the user").at(kinds.Post, name)
+    let body = UserBody(password, rules.token_policies, rules.token_ttl, rules.token_max_ttl)
+    let _ = r.settings_json(body)?.safe_to_repeat().send()
+  }
+
+  // Only the password of a user of userpass.
+  fn set_password(self, name: String, password: String) -> ! {
+    let r = self.shelf("users", "the user").at(kinds.Post, name)?.with_path_end("password")
+    let _ = r.json(PasswordOnly(password)).safe_to_repeat().send()
+  }
+
+  fn delete_user(self, name: String) -> ! {
+    self.shelf("users", "the user").delete(name)
+  }
+
+  fn users(self) -> List[String]! {
+    self.shelf("users", "the user").list()
+  }
+
+  fn set_group[T](self, name: String, value: T) -> ! {
+    self.shelf("groups", "the group").set(name, value)
+  }
+
+  fn delete_group(self, name: String) -> ! {
+    self.shelf("groups", "the group").delete(name)
+  }
+
+  fn groups(self) -> List[String]! {
+    self.shelf("groups", "the group").list()
+  }
+
+  private fn shelf(self, part: String, what: String) -> Shelf {
+    Shelf(self.client, "auth/{self.mount}/{part}", what)
+  }
+
+  // ================================================================ AppRole
+
+  // The first half of what a program signs in with. Not a secret.
+  fn role_id(self, role: String) -> String! {
+    let a: RoleId = self.roles_shelf().at(kinds.Get, role)?.with_path_end("role-id").read()
+    a.role_id
+  }
+
+  fn set_role_id(self, role: String, id: String) -> ! {
+    let r = self.roles_shelf().at(kinds.Post, role)?.with_path_end("role-id")
+    let _ = r.open_json(RoleId(id)).safe_to_repeat().send()
+  }
+
+  // The second half: a new one. Better for others: `secret_id_wrapped`.
+  fn secret_id(self, role: String, request: SecretIdRequest) -> SecretId! {
+    self.roles_shelf().at(kinds.Post, role)?.with_path_end("secret-id").settings_json(request)?.read()
+  }
+
+  // The same, for a program that opens it once, `vault.wrapped_secret_id(...)`: if
+  // somebody opened it on the way, it won't work, and you know.
+  fn secret_id_wrapped(self, role: String, request: SecretIdRequest, seconds: Int) -> Wrapped! {
+    self.roles_shelf().at(kinds.Post, role)?.with_path_end("secret-id").settings_json(request)?.wrapped(seconds)
+  }
+
+  // One of your own choice, for a program that already has it.
+  fn set_secret_id(self, role: String, secret_id: String, request: SecretIdRequest) -> SecretId! {
+    let body = OwnSecretId(
+      secret_id,
+      request.metadata,
+      request.cidr_list,
+      request.token_bound_cidrs,
+      request.num_uses,
+      request.ttl
+    )
+    self.roles_shelf().at(kinds.Post, role)?.with_path_end("custom-secret-id").settings_json(body)?.read()
+  }
+
+  // The accessors of a role's secret ids.
+  fn secret_ids(self, role: String) -> List[String]! {
+    self.roles_shelf().at(kinds.Get, role)?.with_path_end("secret-id").names()
+  }
+
+  // What's known about a secret id: its metadata, its time, its uses.
+  fn look_up_secret_id[T](self, role: String, secret_id: String) -> T! {
+    let r = self.roles_shelf().at(kinds.Post, role)?.with_path_end("secret-id/lookup")
+    r.json(OnlySecretId(secret_id)).safe_to_repeat().read()
+  }
+
+  fn destroy_secret_id(self, role: String, secret_id: String) -> ! {
+    let r = self.roles_shelf().at(kinds.Post, role)?.with_path_end("secret-id/destroy")
+    let _ = r.json(OnlySecretId(secret_id)).safe_to_repeat().send()
+  }
+
+  fn destroy_secret_id_accessor(self, role: String, accessor: String) -> ! {
+    let r = self.roles_shelf().at(kinds.Post, role)?.with_path_end("secret-id-accessor/destroy")
+    let _ = r.open_json(OnlyAccessor(accessor)).safe_to_repeat().send()
+  }
+
+  // Cleans up secret ids that ended.
+  fn tidy_secret_ids(self) -> Answer! {
+    self.client.at(kinds.Post, "auth/{self.mount}/tidy/secret-id")?.send()
+  }
+}
+
+private type UserBody {
+  #[Sensitive]
+  password: String
+  token_policies: List[String]?
+  token_ttl: String?
+  token_max_ttl: String?
+}

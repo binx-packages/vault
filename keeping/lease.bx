@@ -1,0 +1,133 @@
+/*
+  lease: a secret that ends, kept good. A password for the database lives an hour, and a
+  program for months.
+
+    let login = vault.database("database").keep("orders")
+    let c = login.credentials()          // good now, however long the program runs
+
+  Its token matters too: when a token ends, Vault takes back every secret that was given
+  to it. So when the client signs in again, a new secret is fetched at once.
+*/
+
+import calls.answer.{Answer}
+import calls.client.{Client}
+import calls.request.{Request}
+import core.kinds
+import keeping.keeper.{Keeper}
+import keeping.life.{Held, Life}
+import secrets.database.{Credentials}
+
+type LeaseLife implements Life {
+  client: Client
+  request: Request
+
+  fn fetch(self) -> Held! {
+    let a = self.request.send()
+    if a.lease_id != "" {
+      return Held(a, a.lease_id, a.lease_seconds, a.renewable and a.lease_seconds > 0)
+    }
+
+    // A password that Vault changes now and then has no lease, but says until when it's
+    // good. Around that moment there's nothing to say: a second.
+    let r: Rotated = a.read() catch _ {
+      Rotated()
+    }
+    let seconds = match r.ttl {
+      some(n) -> answer.seconds_of(n)
+      none -> return Invalid("vault: {self.request.path}: this secret has no lease, so there's nothing to keep")
+    }
+    Held(a, r.password, seconds > 0 ? seconds : 1, false)
+  }
+
+  fn renew(self, held: Held) -> Held! {
+    let body = Renewal(held.id, self.client.settings.renew_seconds)
+    let a = self.client.request(kinds.Post, "sys/leases/renew").safe_to_repeat().json(body).send()
+
+    // The secret stays the same: only its lease is longer.
+    var kept = held.answer
+    kept.lease_seconds = a.lease_seconds
+    kept.came_at = a.came_at
+    Held(kept, held.id, a.lease_seconds > 0 ? a.lease_seconds : 1, a.renewable)
+  }
+
+  fn give_back(self, held: Held) {
+    if held.answer.lease_id != "" {
+      self.client.leases().revoke(held.id) catch _ {}
+    }
+  }
+
+  fn again(self) -> Bool {
+    true
+  }
+}
+
+private type Rotated {
+  ttl: Int? = none
+  #[Sensitive]
+  password: String = ""
+}
+
+private type Renewal {
+  lease_id: String
+  increment: Int
+}
+
+/*
+  A secret that's always good, until `close`. Copies of it are the same one: give it to
+  every process that needs it, and ask it again each time.
+*/
+type Kept {
+  private keeper: Keeper
+
+  // The keeper of the token, and this one's number there.
+  private token: Keeper?
+  private id: Int
+
+  // What is good now. When Vault can't be reached and the last one has ended, that's a
+  // failure: a secret that doesn't work any more is never given.
+  fn answer(self) -> Answer! {
+    self.keeper.get()?.answer
+  }
+
+  // The same as a type of yours.
+  fn read[T](self) -> T! {
+    self.answer()?.read()
+  }
+
+  // The same as a user's name and password.
+  fn credentials(self) -> Credentials! {
+    database.credentials_of(self.answer()?)
+  }
+
+  // Another one, when what it gave was refused: somebody took it back.
+  fn renew_now(self, refused: Answer) -> Answer! {
+    let id = refused.lease_id == "" ? refused.text("password")? : refused.lease_id
+    self.keeper.instead_of(id)?.answer
+  }
+
+  // Ends it, and tells Vault to take the secret back.
+  fn close(self) {
+    match self.token {
+      some(k) -> k.forget(self.id)
+      none -> {}
+    }
+    self.keeper.close(true)
+  }
+}
+
+// The answer of `request`, kept good. The first one is fetched now, so what can't work
+// fails here. `tell` hears of each new secret, when the one before is still good.
+fn kept(client: Client, request: Request, tell: fn(Answer)) -> Kept! {
+  let k = keeper.start(LeaseLife(client, request), client.settings, fn(h) { tell(h.answer) })
+  let _ = k.get() catch e {
+    k.close(false)
+    return e
+  }
+  let id = keeper.new_id()
+  let parent = client.keeper()
+  match parent {
+    some(p) -> p.listen(id, k)
+    none -> {}
+  }
+  Kept(k, parent, id)
+}

@@ -1,0 +1,33 @@
+/*
+  life: something from Vault that ends, and how to get more of it. Tokens and leases are
+  kept by the same rules (keeping/keeper.bx).
+*/
+
+import calls.answer.{Answer}
+
+// What is held now.
+type Held {
+  answer: Answer
+
+  // The token, or the lease's id.
+  #[Sensitive]
+  id: String
+
+  // How long it lives from now. 0: for ever.
+  seconds: Int
+  renewable: Bool
+}
+
+interface Life {
+  // A new one.
+  fn fetch(self) -> Held!
+
+  // The same one, for longer.
+  fn renew(self, held: Held) -> Held!
+
+  // Gives it back, when nobody needs it any more.
+  fn give_back(self, held: Held)
+
+  // Whether there can be a new one. Not for a token that somebody gave.
+  fn again(self) -> Bool
+}

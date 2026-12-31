@@ -1,0 +1,486 @@
+// Requests, answers, tries, redirects, and what the cluster says about itself.
+
+import base64
+import calls.index
+import core.settings.{Settings}
+import env
+import fs
+import http
+import limit
+import net
+import retry
+import shared
+import tests.pretend
+import time
+import vault
+
+let EMPTY = '{"data":{}}'
+
+type Drink {
+  name: String
+  cents: Int
+  note: String? = none
+}
+
+type Shop {
+  city: String = ""
+}
+
+type Login {
+  user: String
+  #[Sensitive]
+  password: String
+}
+
+// ================================================================ any path
+
+fn test_any_path() -> ! {
+  let c = pretend.knows({
+    "GET cubbyhole/shop": '{"request_id":"r1","lease_id":"","warnings":["old"],"data":{"city":"Laval","n":3}}',
+    "POST cubbyhole/shop": "204 ",
+    "PATCH cubbyhole/shop": '{"data":{}}',
+    "DELETE cubbyhole/shop": "204 ",
+    "GET cubbyhole?list=true": '{"data":{"keys":["a","b/"]}}',
+    "GET empty?list=true": '404 {"errors":[]}',
+    "GET nothing?list=true": '{"data":{"keys":null}}',
+    "GET sys/mounts?help=1": '{"help":"about mounts"}',
+    "POST sys/seal": "204 "
+  })
+  let shop: Shop = c.read("cubbyhole/shop")
+  assert_eq(shop.city, "Laval")
+  let a = c.at(vault.Get, "cubbyhole/shop")?.send()
+  assert_eq(a.request_id, "r1")
+  assert_eq(a.warnings, ["old"])
+  assert_eq(a.text("city")?, "Laval")
+  assert_eq(pretend.kind_of(pretend.failure(a.text("n"))), "Invalid")
+  assert_eq(pretend.kind_of(pretend.failure(a.text("no"))), "NotFound")
+  assert_eq(a.status, 200)
+
+  assert_eq(c.write("cubbyhole/shop", Shop("Lévis"))?.status, 204)
+  assert_eq(pretend.last(), 'POST cubbyhole/shop {"city":"Lévis"}')
+  let _ = c.patch("cubbyhole/shop", Shop("Lévis"))
+  assert_eq(pretend.last_header("Content-Type"), "application/merge-patch+json")
+  c.delete("cubbyhole/shop")
+  assert_eq(c.list("cubbyhole")?, ["a", "b/"])
+  assert_eq(c.list("empty")?, [])
+  assert_eq(c.list("nothing")?, [])
+  assert_eq(c.help("sys/mounts")?, "about mounts")
+  assert_eq(c.run("sys/seal")?.data()?.keys(), [])
+  assert_eq(pretend.last(), "POST sys/seal")
+
+  // What Vault wants on every call.
+  assert_eq(pretend.last_header("X-Vault-Token"), pretend.TOKEN)
+  assert_eq(pretend.last_header("X-Vault-Request"), "true")
+  pretend.assert_has(pretend.last_header("User-Agent"), "vault-binx/")
+}
+
+// A field that logs hide is what Vault has to get.
+fn test_sensitive_fields_are_sent() -> ! {
+  let c = pretend.knows({"POST a/b": "204 "})
+  let _ = c.write("a/b", Login("cafe", "very secret"))
+  assert_eq(pretend.last(), 'POST a/b {"user":"cafe","password":"very secret"}')
+}
+
+fn test_paths_that_lead_out() -> ! {
+  let c = pretend.knows({})
+  for path in ["../sys/seal", "a/../../b", "", "a//b", "a/.", "/a"] {
+    assert_eq(pretend.kind_of(pretend.failure(c.run(path))), "Invalid")
+  }
+  assert_eq(http.sent().len(), 0)
+}
+
+fn test_a_request_step_by_step() -> ! {
+  let c = pretend.knows({"POST a/b": '{"data":{}}', "GET a/b": '{"data":{}}'})
+  let r = c.at(vault.Post, "a/b")?.query("x y", "1&2").header("X-Own", "me").from_active().timeout(500)
+  let _ = r.bytes("abc".to_bytes(), "text/plain").send()
+  let s = http.sent()[0]
+  pretend.assert_has(s.url, "/v1/a/b?x%20y=1%262")
+  assert_eq(pretend.header(s, "x-own"), "me")
+  assert_eq(pretend.header(s, "x-vault-forward"), "active-node")
+  assert_eq(s.body, "abc")
+
+  let _ = c.at(vault.Post, "a/b")?.settings_json(Drink("latte", 5))?.send()
+  assert_eq(pretend.last(), 'POST a/b {"name":"latte","cents":5}')
+  let whole: Shop = c.at(vault.Get, "a/b")?.read_whole()
+  assert_eq(whole.city, "")
+}
+
+fn test_answers_that_make_no_sense() -> ! {
+  let c = pretend.knows({"GET a": "hello secret", "GET b": '{"data":7}', "GET c": "200 ", "GET d": '{"data":{"city":5}}'})
+  let e = pretend.failure(c.at(vault.Get, "a")?.send())
+  assert_eq(e.message, "vault: the answer isn't one of Vault's")
+  let whole: Shop! = c.at(vault.Get, "a")?.read_whole()
+  pretend.assert_has(pretend.failure(whole).message, "isn't what was expected")
+  let d: Shop! = c.read("d")
+  pretend.assert_has(pretend.failure(d).message, "isn't what was expected")
+  assert_eq(pretend.kind_of(pretend.failure(c.at(vault.Get, "b")?.send()?.text("x"))), "NotFound")
+  assert_eq(c.at(vault.Get, "c")?.send()?.data()?.keys(), [])
+}
+
+// JSON as deep as a well stops nobody's program.
+fn test_a_very_deep_answer() -> ! {
+  let deep = '{"data":' + '{"a":'.repeat(5_000) + "1" + "\}".repeat(5_000) + "\}"
+  let c = pretend.answers(fn(_s) => http.text(deep))
+  assert_eq(pretend.kind_of(pretend.failure(c.at(vault.Get, "a")?.send())), "Failed")
+}
+
+fn test_leases_and_numbers_from_outside() -> ! {
+  let c = pretend.knows({
+    "GET a": '{"lease_id":"a/1","lease_duration":60,"renewable":true,"data":{}}',
+    "GET b": '{"lease_id":"a/2","lease_duration":9000000000000000000,"data":{}}',
+    "GET c": '{"lease_id":"a/3","lease_duration":-5,"data":{}}',
+    "GET d": '{"data":{}}'
+  })
+  let a = c.at(vault.Get, "a")?.send()
+  assert((a.seconds_left() ?? 0) > 58)
+  assert(not a.ended())
+  assert_eq(c.at(vault.Get, "b")?.send()?.lease_seconds, 315_360_000)
+  assert(c.at(vault.Get, "c")?.send()?.ended())
+  assert_eq(c.at(vault.Get, "d")?.send()?.seconds_left() ?? -1, -1)
+}
+
+// ================================================================ again
+
+// Fails `times` times, then works.
+fn shaky(count: shared.Number, times: Int, status: Int) -> http.Response! {
+  if count.add(1) <= times {
+    return pretend.error_answer(status, "not now")
+  }
+  http.text('{"data":{"city":"Laval"}}')
+}
+
+fn tries_of(method: vault.Method, status: Int, safe: Bool) -> Int! {
+  let count = shared.number(0)
+  let c = pretend.answers(fn(_s) => shaky(count, 100, status))
+  let r = c.at(method, "a")
+  let _ = (safe ? r.safe_to_repeat() : r).send() catch _ {
+    return count.get()
+  }
+  0
+}
+
+fn test_what_is_tried_again() -> ! {
+  // A read, whatever went wrong on the server's side.
+  assert_eq(tries_of(vault.Get, 500, false)?, 3)
+  assert_eq(tries_of(vault.Delete, 502, false)?, 3)
+
+  // A change only when Vault refused before it did anything, or when it's harmless.
+  assert_eq(tries_of(vault.Post, 500, false)?, 1)
+  assert_eq(tries_of(vault.Patch, 502, false)?, 1)
+  assert_eq(tries_of(vault.Post, 503, false)?, 3)
+  assert_eq(tries_of(vault.Post, 429, false)?, 3)
+  assert_eq(tries_of(vault.Post, 412, false)?, 3)
+  assert_eq(tries_of(vault.Post, 500, true)?, 3)
+
+  // Never what won't change.
+  assert_eq(tries_of(vault.Get, 400, false)?, 1)
+  assert_eq(tries_of(vault.Get, 404, false)?, 1)
+  assert_eq(tries_of(vault.Get, 501, false)?, 1)
+}
+
+fn test_it_works_in_the_end() -> ! {
+  let count = shared.number(0)
+  let c = pretend.answers(fn(_s) => shaky(count, 2, 503))
+  let shop: Shop = c.read("a")
+  assert_eq(shop.city, "Laval")
+  assert_eq(count.get(), 3)
+
+  // One try, and your own way.
+  let n = shared.number(0)
+  let c1 = pretend.answers(fn(_s) => shaky(n, 9, 503))
+  let _ = pretend.failure(c1.at(vault.Get, "a")?.tries(1).send())
+  assert_eq(n.get(), 1)
+  let _ = pretend.failure(c1.with_retries(retry.exponential(1).tries(5)).at(vault.Get, "a")?.send())
+  assert_eq(n.get(), 6)
+}
+
+// The request never left: a change can be sent again too.
+fn test_a_server_that_is_away() -> ! {
+  let count = shared.number(0)
+  let c = pretend.answers(fn(_s) -> http.Response! {
+    let _ = count.add(1)
+    Unavailable("could not connect to vault.example.qc.ca")
+  })
+  let e = pretend.failure(c.run("a"))
+  assert_eq(count.get(), 3)
+  assert_eq(pretend.kind_of(e), "Unavailable")
+  pretend.assert_has(e.message, "no answer to use")
+}
+
+// ================================================================ several servers
+
+fn state(cluster: String, here: Int, far: Int) -> String {
+  base64.encode("v1:{cluster}:{here}:{far}:abcd".to_bytes())
+}
+
+fn with_state(s: String) -> http.Response {
+  http.text(EMPTY).with_header("X-Vault-Index", s)
+}
+
+fn test_reading_what_was_just_written() -> ! {
+  let new = state("c1", 5, 3)
+  let c = pretend.answers(fn(_s) => with_state(new))
+  let _ = c.run("a")
+  assert_eq(pretend.last_header("x-vault-index"), "")
+  let _ = c.run("a")
+  assert_eq(pretend.last_header("x-vault-index"), new)
+  assert_eq(pretend.last_header("x-vault-inconsistent"), "")
+
+  // Told not to ask again, but to be sent to the active server.
+  var settings = pretend.quick()
+  settings.when_behind = vault.AskActive
+  let c2 = pretend.answers_with(settings, fn(_s) => with_state(new))
+  let _ = c2.run("a")
+  assert_eq(pretend.last_header("x-vault-inconsistent"), "")
+  let _ = c2.run("a")
+  assert_eq(pretend.last_header("x-vault-inconsistent"), "forward-active-node")
+
+  settings.read_your_writes = false
+  let c3 = pretend.answers_with(settings, fn(_s) => with_state(new))
+  let _ = c3.run("a")
+  let _ = c3.run("a")
+  assert_eq(pretend.last_header("x-vault-index"), "")
+}
+
+fn after(states: List[String]) -> String {
+  let i = index.start()
+  for s in states {
+    i.record(s)
+  }
+  i.state()
+}
+
+fn test_states_in_order() {
+  let a = state("c1", 5, 3)
+  let newer = state("c1", 6, 3)
+  let far = state("c1", 4, 9)
+  assert_eq(after([a, newer]), newer)
+  assert_eq(after([newer, a]), newer)
+  assert_eq(after([a, a]), a)
+  assert_eq(after([a, far]), far)
+  assert_eq(after([a, state("c2", 1, 1)]), state("c2", 1, 1))
+
+  // What isn't one is never sent back.
+  for bad in ["", "%%%", base64.encode("v1:c:x:1:h".to_bytes()), base64.encode("v1::1:1:h".to_bytes()), base64.encode(Bytes.from_list([200]) ?? "".to_bytes()), "A".repeat(5_000)] {
+    assert_eq(after([bad]), "")
+  }
+}
+
+fn test_what_the_settings_add_to_each_call() -> ! {
+  var settings = pretend.quick()
+  settings.mfa = "totp:123456"
+  settings.headers = {"X-Shop": "7"}
+  settings.agent = "montreal-shop/1.4"
+  settings.namespace = "admin/"
+  let c = pretend.answers_with(settings, fn(_s) => http.text(EMPTY))
+  let _ = c.run("a")
+  assert_eq(pretend.last_header("x-vault-mfa"), "totp:123456")
+  assert_eq(pretend.last_header("x-shop"), "7")
+  assert_eq(pretend.last_header("x-vault-namespace"), "admin")
+  pretend.assert_has(pretend.last_header("user-agent"), "montreal-shop/1.4 vault-binx/")
+}
+
+// ================================================================ redirects
+
+fn to(place: String, status: Int) -> http.Response {
+  http.text("").status(status).with_header("Location", place)
+}
+
+fn test_a_redirect_to_the_same_server() -> ! {
+  let c = pretend.answers(fn(s) => s.url.ends_with("/a") ? to("/v1/b", 307) : http.text('{"data":{"city":"Laval"}}'))
+  let shop: Shop = c.read("a")
+  assert_eq(shop.city, "Laval")
+  let _ = c.write("a", Shop("Laval"))
+  assert_eq(pretend.last(), 'POST b {"city":"Laval"}')
+}
+
+fn test_a_redirect_to_the_active_server() -> ! {
+  var settings = pretend.quick()
+  settings.redirect_to = ["https://vault-2.example.qc.ca:8200"]
+  let c = pretend.answers_with(settings, fn(s) => s.url.contains("vault-2") ? http.text('{"data":{}}') : to("https://vault-2.example.qc.ca:8200/v1/a", 307))
+  let _ = c.run("a")
+  pretend.assert_has((http.sent().last() ?? panic("nothing")).url, "vault-2")
+}
+
+fn test_redirects_that_are_not_followed() -> ! {
+  // Another server, one that sends us in circles, one that doesn't say where.
+  let c = pretend.answers(fn(_s) => to("https://evil.example/v1/a", 302))
+  let e = pretend.failure(c.run("a"))
+  assert_eq(pretend.kind_of(e), "Forbidden")
+  assert_eq(e.fields["redirect"] ?? "", "https://evil.example")
+  assert_eq(http.sent().len(), 1)
+
+  let c2 = pretend.answers(fn(_s) => to("/v1/a", 307))
+  pretend.assert_has(pretend.failure(c2.at(vault.Get, "a")?.tries(1).send()).message, "more than 1 redirects")
+  assert_eq(http.sent().len(), 2)
+  let c3 = pretend.answers(fn(_s) => http.text("").status(307))
+  pretend.assert_has(pretend.failure(c3.at(vault.Get, "a")?.tries(1).send()).message, "wasn't followed")
+  var settings = pretend.quick()
+  settings.redirects = 0
+  let c4 = pretend.answers_with(settings, fn(_s) => to("/v1/b", 307))
+  pretend.assert_has(pretend.failure(c4.at(vault.Get, "a")?.tries(1).send()).message, "wasn't followed")
+}
+
+// ================================================================ limits
+
+fn test_not_faster_than_the_limit() -> ! {
+  var settings = pretend.quick()
+  settings.rate = limit.per_second(20).burst(1)
+  let c = pretend.answers_with(settings, fn(_s) => http.text('{"data":{}}'))
+  let began = time.now_ms()
+  for _ in 0..4 {
+    let _ = c.run("a")
+  }
+  assert(time.now_ms() - began >= 100)
+}
+
+// Sends a body without an end.
+fn flood(c: net.Conn) {
+  let _ = c.read_within(2_000)
+  let _ = c.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+  let piece = "a".repeat(4_096)
+  while c.write("1000\r\n{piece}\r\n") {}
+}
+
+// Takes the request, and says nothing.
+fn silent(c: net.Conn) {
+  let _ = c.read_within(2_000)
+  time.sleep(3_000)
+}
+
+fn client_of(answer: fn(net.Conn), settings: Settings) -> vault.Client! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let l = pretend.listener()
+  spawn l.serve(answer, net.Limits())
+  vault.client("http://127.0.0.1:{l.port}", vault.token(pretend.TOKEN), settings)
+}
+
+fn test_an_answer_that_never_ends() -> ! {
+  var settings = pretend.quick()
+  settings.max_answer = 100_000
+  settings.tries = 1
+  let c = client_of(flood, settings)
+  let began = time.now_ms()
+  let e = pretend.failure(c.at(vault.Get, "a")?.send())
+  pretend.assert_has(e.message, "no answer to use")
+  assert(time.now_ms() - began < 3_000)
+}
+
+fn test_a_server_that_says_nothing() -> ! {
+  var settings = pretend.quick()
+  settings.timeout_ms = 200
+  let c = client_of(silent, settings)
+  let began = time.now_ms()
+  let e = pretend.failure(c.run("a"))
+  assert_eq(pretend.kind_of(e), "Unavailable")
+
+  // A change isn't sent twice: the first one may have been done.
+  assert(time.now_ms() - began < 1_000)
+}
+
+// Says the request that it got, as the wire had it.
+fn echo(c: net.Conn) {
+  let got = c.read_within(2_000) ?? ""
+  let body = '{"data":{"head":"' + base64.encode(got.to_bytes()) + '"}}'
+  let _ = c.write("HTTP/1.1 200 OK\r\nContent-Length: {body.len()}\r\nConnection: close\r\n\r\n{body}")
+}
+
+fn test_the_wire() -> ! {
+  var settings = pretend.quick()
+  settings.mfa = "totp:123456"
+  let c = client_of(echo, settings)
+  let head = (base64.decode(c.at(vault.Get, "a")?.send()?.text("head")?) ?? "".to_bytes()).to_string_lossy().lower()
+  pretend.assert_has(head, "x-vault-mfa: totp:123456\r\n")
+  pretend.assert_has(head, "x-vault-token: {pretend.TOKEN}\r\n")
+}
+
+fn test_a_unix_socket() -> ! {
+  let home = pretend.clean()
+  http.stop_faking()
+  let l = net.listen_unix("{home}/s", net.OnlyMe)
+  spawn l.serve(echo, net.Limits())
+  let c = vault.client("unix://{home}/s", vault.no_token(), pretend.quick())
+  let head = (base64.decode(c.at(vault.Get, "a")?.send()?.text("head")?) ?? "".to_bytes()).to_string_lossy()
+  pretend.assert_has(head, "GET /v1/a HTTP/1.1")
+  pretend.assert_lacks(head, "Token")
+  l.close_listener()
+}
+
+// ================================================================ into a file
+
+fn test_a_large_answer_goes_to_a_file() -> ! {
+  let c = pretend.knows({"GET sys/storage/raft/snapshot": "every secret", "GET b": '403 {"errors":["no"]}'})
+  let path = "{env.get("HOME") ?? ""}/snapshot"
+  c.sys().save_snapshot(path)
+  assert_eq(fs.read(path)?, "every secret")
+
+  // Only this program's user reads it, and what fails leaves nothing.
+  assert_eq(fs.info(path)?.permissions(), "600")
+  assert_eq(pretend.kind_of(pretend.stopped(c.at(vault.Get, "b")?.save("{path}2"))), "Forbidden")
+  assert_eq(fs.list(env.get("HOME") ?? "")?, ["snapshot"])
+}
+
+// ================================================================ who listens
+
+fn test_traces() -> ! {
+  let told: Channel[String] = channel(10)
+  let c = pretend.knows({"GET a/b": '{"data":{}}', "GET no": '403 {"errors":["no"]}'})
+  let t = c.in_namespace("montreal")?.traced(fn(about) => begin(about, told), fn(span, about) { told.send("{span} {about.join(" ")}") })
+  let _ = t.at(vault.Get, "a/b")?.query("x", "hidden").send()
+  let first = told.receive() ?? ""
+  pretend.assert_has(first, "rpc.system vault http.request.method GET server.address {pretend.ADDRESS} url.path /v1/a/b vault.namespace montreal")
+  pretend.assert_lacks(first, "hidden")
+  assert_eq(told.receive() ?? "", "span http.response.status_code 200")
+  let _ = pretend.failure(t.at(vault.Get, "no")?.send())
+  let _ = told.receive()
+  pretend.assert_has(told.receive() ?? "", "error.type 403 error.message vault: no: no (403) http.response.status_code 403")
+}
+
+fn begin(about: List[String], told: Channel[String]) -> String {
+  told.send(about.join(" "))
+  "span"
+}
+
+// ================================================================ making a client
+
+fn made(settings: Settings) -> Error {
+  pretend.failure(vault.client(pretend.ADDRESS, vault.no_token(), settings))
+}
+
+fn test_settings_that_cannot_be() -> ! {
+  let home = pretend.clean()
+  for name in ["X-Vault-Token", "Authorization"] {
+    pretend.assert_has(made(Settings(headers: {name: "x"})).message, "doesn't go in Settings(headers:)")
+  }
+  pretend.assert_has(made(Settings(certificate: "a.pem")).message, "go together")
+  pretend.assert_has(made(Settings(ca_pem: "nothing")).message, "no certificate")
+  pretend.assert_has(made(Settings(namespace: "a/../b")).message, "the namespace")
+  assert_eq(pretend.kind_of(made(Settings(ca_pem: "x", ca_file: "{home}/no"))), "NotFound")
+  let c = vault.client(pretend.ADDRESS, vault.no_token(), Settings(ca_file: "{home}/own.pem", namespace: "a/b/"))
+  assert_eq(c.settings.namespace, "a/b")
+  assert_eq(c.in_namespace("")?.settings.namespace, "")
+}
+
+let PEM = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
+
+// A folder and a text become one file, which only this program can change.
+fn test_certificate_authorities() -> ! {
+  let home = pretend.clean()
+  fs.make_dir("{home}/ca")
+  fs.make_dir("{home}/ca/folder")
+  fs.write("{home}/ca/a.pem", PEM)
+  fs.write("{home}/one.pem", PEM.replace("AAAA", "BBBB"))
+  let s = Settings(ca_folder: "{home}/ca", ca_file: "{home}/one.pem", ca_pem: PEM.replace("AAAA", "CCCC"))
+  let c = vault.client(pretend.ADDRESS, vault.no_token(), s)
+  let all = fs.read(c.authorities_file())
+  for part in ["AAAA", "BBBB", "CCCC"] {
+    pretend.assert_has(all, part)
+  }
+  assert_eq(fs.info(fs.temp_dir()?)?.permissions(), "700")
+
+  // The file is used: these aren't real certificates.
+  http.stop_faking()
+  let real = vault.client("https://127.0.0.1:26999", vault.no_token(), s)
+  assert_eq(pretend.kind_of(pretend.failure(real.at(vault.Get, "a")?.tries(1).send())), "Failed")
+}

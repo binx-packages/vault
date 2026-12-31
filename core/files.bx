@@ -1,0 +1,33 @@
+/*
+  files: reading files that a setting names. What is there may be anything: a folder, a
+  pipe that never ends, /dev/zero.
+*/
+
+import fs
+
+// A file's text, when it's an ordinary file of at most `most` bytes. `what` says in the
+// message what it's for.
+fn read_limited(path: String, what: String, most: Int) -> String! {
+  let info = fs.info(path) catch e {
+    return NotFound("vault: {what} {path} can't be read: {e.message}", {"path": path})
+  }
+  if info.kind != fs.Regular {
+    return Invalid("vault: {what} {path} isn't a file", {"path": path})
+  }
+
+  // What the system says about the size can be wrong (/proc) or change: what counts is
+  // what is read.
+  let f = fs.open_raw(path) catch e {
+    return Forbidden("vault: {what} {path} can't be read: {e.message}", {"path": path})
+  }
+  let got: Bytes?! = f.read_block(most + 1)
+  f.close() catch _ {}
+  let data = got? ?? "".to_bytes()
+  if data.len() > most {
+    return Invalid("vault: {what} {path} is larger than {most} bytes", {"path": path})
+  }
+  match data.to_string() {
+    some(text) -> text
+    none -> Invalid("vault: {what} {path} isn't text", {"path": path})
+  }
+}

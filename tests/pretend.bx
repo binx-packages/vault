@@ -1,0 +1,214 @@
+/*
+  pretend: what the tests share. Vault is a function here, or a small server on this
+  computer: no real one is ever asked, and no real token is looked for: the variables that
+  could lead to one are emptied first, and the home is an empty folder.
+*/
+
+import calls.client.{Client}
+import core.settings.{Settings}
+import env
+import fs
+import http
+import net
+import vault
+
+let NAMES = [
+  "ADDR",
+  "AGENT_ADDR",
+  "TOKEN",
+  "NAMESPACE",
+  "CACERT",
+  "CACERT_BYTES",
+  "CAPATH",
+  "CLIENT_CERT",
+  "CLIENT_KEY",
+  "CLIENT_TIMEOUT",
+  "MAX_RETRIES",
+  "MFA",
+  "HEADERS",
+  "RATE_LIMIT",
+  "DISABLE_REDIRECTS",
+  "SKIP_VERIFY",
+  "SRV_LOOKUP",
+  "TLS_SERVER_NAME",
+  "WRAP_TTL",
+  "PROXY_ADDR",
+  "HTTP_PROXY"
+]
+
+// Nobody listens there: a request that no test expected ends on this computer.
+let NOWHERE = "http://127.0.0.1:9"
+let ADDRESS = "https://vault.example.qc.ca:8200"
+let TOKEN = "hvs.token-of-the-tests"
+
+// An empty computer: no variables, and a home with nothing in it. Gives the home.
+fn clean() -> String! {
+  for name in NAMES {
+    env.set("VAULT_{name}", "")
+    env.set("BAO_{name}", "")
+  }
+  for name in ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"] {
+    env.set(name, "")
+  }
+  for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+    env.set(name, NOWHERE)
+  }
+  env.set("NO_PROXY", "127.0.0.1,localhost,169.254.169.254")
+  env.set("no_proxy", "127.0.0.1,localhost,169.254.169.254")
+  http.fake({})
+  let home = fs.temp_dir()
+  env.set("HOME", home)
+  home
+}
+
+// Settings that don't wait between tries.
+fn quick() -> Settings {
+  Settings(first_pause_ms: 1, longest_pause_ms: 2, rest_ms: 1, longest_rest_ms: 4, doubt_ms: 0)
+}
+
+// ================================================================ Vault as a function
+
+/*
+  A client of a Vault that knows these answers: "POST auth/token/create" and its JSON. One
+  with a status before it, "403 {...}", isn't a good one. The parameters after ? count
+  only when the rule has them.
+*/
+fn knows(rules: Map[String, String]) -> Client! {
+  answers(fn(s) => by_rules(rules, s))
+}
+
+// A client whose requests this function answers.
+fn answers(answer: fn(http.Sent) -> http.Response!) -> Client! {
+  answers_with(quick(), answer)
+}
+
+fn answers_with(settings: Settings, answer: fn(http.Sent) -> http.Response!) -> Client! {
+  let _ = clean()
+  http.fake_with(answer)
+  vault.client(ADDRESS, vault.token(TOKEN), settings)
+}
+
+fn by_rules(rules: Map[String, String], s: http.Sent) -> http.Response! {
+  let whole = "{s.method} {path_of(s)}"
+  let short = whole.slice(0, whole.find("?") ?? whole.len())
+  match rules[whole] {
+    some(text) -> return reply(text)
+    none -> {}
+  }
+  match rules[short] {
+    some(text) -> reply(text)
+    none -> error_answer(404, "no rule for {whole}")
+  }
+}
+
+// "403 {...}", or the JSON alone.
+fn reply(text: String) -> http.Response {
+  let status = text.slice(0, text.len() < 3 ? text.len() : 3).to_int() ?? 0
+  if status == 0 {
+    return http.text(text)
+  }
+  http.text(text.slice(text.len() < 4 ? text.len() : 4, text.len())).status(status)
+}
+
+fn error_answer(status: Int, why: String) -> http.Response {
+  http.text('{"errors":["' + why + '"]}').status(status)
+}
+
+// What follows /v1/ in a request's address.
+fn path_of(s: http.Sent) -> String {
+  let at = s.url.find("/v1/") ?? -4
+  s.url.slice(at + 4, s.url.len())
+}
+
+// The newest request: "POST sys/seal" and its body.
+fn last() -> String {
+  match http.sent().last() {
+    some(s) -> line(s)
+    none -> ""
+  }
+}
+
+fn line(s: http.Sent) -> String {
+  "{s.method} {path_of(s)} {s.body}".trim()
+}
+
+fn lines() -> List[String] {
+  http.sent().map(fn(s) => line(s))
+}
+
+fn header(s: http.Sent, name: String) -> String {
+  for n, value in s.headers {
+    if n.lower() == name.lower() {
+      return value
+    }
+  }
+  ""
+}
+
+fn last_header(name: String) -> String {
+  match http.sent().last() {
+    some(s) -> header(s, name)
+    none -> ""
+  }
+}
+
+// ================================================================ Vault as a server
+
+// A server on this computer, on the first free port of the tests' own. Gives its address.
+fn serve(answer: fn(http.Request) -> http.Response) -> String {
+  let l = listener()
+  spawn http.serve_on(l, 0, answer, http.Immediate, http.start_plain)
+  "http://127.0.0.1:{l.port}"
+}
+
+fn listener() -> net.Listener {
+  for port in 26800..26990 {
+    match net.listen_on("127.0.0.1", port) {
+      ok(l) -> return l
+      err(_) -> {}
+    }
+  }
+  panic("every port of the tests is taken")
+}
+
+// ================================================================ small pieces
+
+// What a sign-in says.
+fn auth(token: String, seconds: Int, renewable: Bool) -> String {
+  '{"auth":{"client_token":"' + token + '","accessor":"acc-' + token + '","policies":["default"],"lease_duration":' + "{seconds}" + ',"renewable":' + "{renewable}" + "}\}"
+}
+
+// The failure of something that had to fail.
+fn failure[T](got: T!) -> Error {
+  match got {
+    ok(_) -> Failed("it worked")
+    err(e) -> e
+  }
+}
+
+fn stopped(got: !) -> Error {
+  match got {
+    ok -> Failed("it worked")
+    err(e) -> e
+  }
+}
+
+fn kind_of(e: Error) -> String {
+  match e.kind {
+    NotFound -> "NotFound"
+    Invalid -> "Invalid"
+    Conflict -> "Conflict"
+    Unauthorized -> "Unauthorized"
+    Forbidden -> "Forbidden"
+    Unavailable -> "Unavailable"
+    Failed -> "Failed"
+  }
+}
+
+fn assert_has(text: String, part: String) {
+  assert(text.contains(part), "\"{part}\" isn't in: {text}")
+}
+
+fn assert_lacks(text: String, part: String) {
+  assert(not text.contains(part), "\"{part}\" is in: {text}")
+}

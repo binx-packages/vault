@@ -1,0 +1,447 @@
+/*
+  request: one call, completed step by step, then sent.
+
+    let a = client.request(vault.Post, "secret/data/shop")
+      .json(Change("latte"))
+      .timeout(5_000)
+      .send()
+
+  A call that failed in a way that can pass (a server that starts, too many calls, no
+  answer) is made again after a pause, when doing it twice does no harm: a read, a
+  deletion, anything that Vault refused before it began, and the rest when you say so.
+*/
+
+import calls.answer.{Answer, Wrapped}
+import calls.client.{Client}
+import core.addresses
+import core.kinds.{Method}
+import core.problems
+import crypto
+import fs
+import http
+import json
+import jsonvalue
+import keeping.lease.{Kept}
+import url
+
+type Request {
+  client: Client
+  method: Method
+
+  // Without the v1/ before it, and with its names already encoded.
+  path: String
+
+  private pairs: List[String] = []
+  private extra: Map[String, String] = {}
+  #[Sensitive]
+  private body: Bytes = "".to_bytes()
+  private body_type: String = ""
+
+  // Whether messages may repeat what's in the body, and more that they may not.
+  private open: Bool = false
+  #[Sensitive]
+  private secrets: List[String] = []
+
+  private repeat: Bool = false
+  private timeout_ms: Int = 0
+  private most_tries: Int = 0
+
+  // ================================================================ what to send
+
+  // A parameter after the ?. Logs on the way have these: nothing secret goes here.
+  fn query(self, name: String, value: String) -> Request {
+    var r = self
+    r.pairs.push("{url.encode(name)}={url.encode(value)}")
+    r
+  }
+
+  // The same for the few that have to be there and are secret: messages hide it.
+  fn secret_query(self, name: String, value: String) -> Request {
+    var r = self.query(name, value)
+    r.secrets.append([value, url.encode(value)])
+    r
+  }
+
+  /*
+    JSON, of any value. Fields with `#[Sensitive]` are sent as they are, that's what Vault
+    is for, and what's in it stays out of every message.
+  */
+  fn json[T](self, value: T) -> Request {
+    self.text(json.encode_with_secrets(value), "application/json")
+  }
+
+  // JSON with nothing secret in it: a message may say which part Vault didn't like.
+  fn open_json[T](self, value: T) -> Request {
+    var r = self.json(value)
+    r.open = true
+    r
+  }
+
+  // The same, without the fields that are `none`: Vault takes a null for "nothing" and
+  // would empty the setting.
+  fn settings_json[T](self, value: T) -> Request! {
+    self.text(without_nulls(json.encode_with_secrets(value))?, "application/json")
+  }
+
+  // Both: no `none`, and nothing secret.
+  fn open_settings[T](self, value: T) -> Request! {
+    var r = self.settings_json(value)?
+    r.open = true
+    r
+  }
+
+  fn text(self, body: String, content_type: String) -> Request {
+    self.bytes(body.to_bytes(), content_type)
+  }
+
+  fn bytes(self, body: Bytes, content_type: String) -> Request {
+    var r = self
+    r.body = body
+    r.body_type = content_type
+    r.open = false
+    r
+  }
+
+  fn header(self, name: String, value: String) -> Request {
+    var r = self
+    r.extra[name.lower()] = value
+    r
+  }
+
+  // Words that no message may have, beside the token and the body.
+  fn hide(self, words: List[String]) -> Request {
+    var r = self
+    r.secrets.append(words)
+    r
+  }
+
+  // The same request one word further: "transit/keys/cards" and "rotate". For fixed words
+  // only: names go through `vault.path`.
+  fn with_path_end(self, word: String) -> Request {
+    var r = self
+    r.path = "{r.path}/{word}"
+    r
+  }
+
+  // ================================================================ how
+
+  // Doing it twice does no harm: it can be tried again.
+  fn safe_to_repeat(self) -> Request {
+    var r = self
+    r.repeat = true
+    r
+  }
+
+  // The most for one try, instead of the settings' `timeout_ms`.
+  fn timeout(self, ms: Int) -> Request {
+    var r = self
+    r.timeout_ms = ms
+    r
+  }
+
+  // How many tries in all, instead of the settings' `tries`. 1: only one.
+  fn tries(self, n: Int) -> Request {
+    var r = self
+    r.most_tries = n
+    r
+  }
+
+  // Straight to the active server, for an answer that knows every change (Vault
+  // Enterprise, when the server allows it).
+  fn from_active(self) -> Request {
+    self.header("x-vault-forward", "active-node")
+  }
+
+  // ================================================================ sending
+
+  // What Vault says. An answer whose status isn't good is a failure (core/problems.bx).
+  fn send(self) -> Answer! {
+    let r = self.raw()
+    answer.of(r.code, r.body)
+  }
+
+  // The secret in the answer, as a type of yours.
+  fn read[T](self) -> T! {
+    answer.read_data(self.raw()?.body)
+  }
+
+  // The whole answer as a type, for the paths that have nothing around it (sys/health).
+  fn read_whole[T](self) -> T! {
+    answer.read_whole(self.raw()?.body)
+  }
+
+  // The answer as it came: a certificate, a public key.
+  fn raw_text(self) -> String! {
+    self.raw()?.body
+  }
+
+  // The names of a list. An empty one isn't a failure.
+  fn names(self) -> List[String]! {
+    var r = self.query("list", "true")
+    let got = r.checked(true)
+    if got.code == 404 {
+      return []
+    }
+    let all: Keys = answer.read_data(got.body)
+    all.keys ?? []
+  }
+
+  /*
+    Vault keeps the answer, and gives a token that opens it once, within `seconds`. Send
+    that token to who needs the secret.
+  */
+  fn wrapped(self, seconds: Int) -> Wrapped! {
+    if seconds < 1 {
+      return Invalid("vault: a wrapped answer can be opened for at least one second")
+    }
+    let a = self.header("x-vault-wrap-ttl", "{seconds}").send()
+    match a.wrapped {
+      some(w) -> w
+      none -> Failed("vault: {self.path}: the answer came without being wrapped")
+    }
+  }
+
+  // The secret of the answer, always good, until you close it (keeping/lease.bx).
+  fn keep(self) -> Kept! {
+    lease.kept(self.client, self, fn(_a) {})
+  }
+
+  // The same. `tell` hears of each new secret, while the one before is still good for a
+  // moment: time to open new connections with it.
+  fn keep_and_tell(self, tell: fn(Answer)) -> Kept! {
+    lease.kept(self.client, self, tell)
+  }
+
+  /*
+    The answer into a file, however large it is, that only this program's user can read.
+    The file is whole, or it isn't there: it's written in a closed folder beside it first.
+  */
+  fn save(self, path: String) -> ! {
+    let folder = "{path}.{crypto.random_bytes(8).hex()}"
+    fs.make_dir(folder)
+    let done: ! = self.saved_in(folder, path)
+    fs.remove_all(folder)
+    done?
+  }
+
+  private fn saved_in(self, folder: String, path: String) -> ! {
+    fs.set_permissions(folder, "700")
+    let _ = self.with_target("{folder}/answer")?
+    fs.set_permissions("{folder}/answer", "600")
+    fs.rename("{folder}/answer", path)
+  }
+
+  private fn with_target(self, path: String) -> http.Response! {
+    let who = self.client.headers("")
+    let r = self.exchange(who, fn(ask) => ask.sink(path))
+    self.judged(r, who, false)
+  }
+
+  private fn raw(self) -> http.Response! {
+    self.checked(false)
+  }
+
+  private fn checked(self, a_list: Bool) -> http.Response! {
+    let span = self.client.trace_start(self.about())
+    let out: http.Response! = self.repeated(a_list)
+    self.client.trace_end(span, happened(out))
+    out
+  }
+
+  private fn repeated(self, a_list: Bool) -> http.Response! {
+    let own = self.client.policy()
+    let policy = (self.most_tries > 0 ? own.tries(self.most_tries) : own).when(fn(e) => self.is_worth_it(e))
+    policy.run(fn() => self.once(a_list))
+  }
+
+  // Only what can work later, and what does no harm when it was done already.
+  private fn is_worth_it(self, e: Error) -> Bool {
+    let safe = self.repeat or self.method.is_repeatable() or (e.fields["not_done"] ?? "") == "yes"
+    match e.kind {
+      Unavailable -> safe
+      _ -> false
+    }
+  }
+
+  // ---------------------------------------------------------------- one try
+
+  // One request, or two when the token had ended before its time.
+  private fn once(self, a_list: Bool) -> http.Response! {
+    let first = self.client.headers("")
+    let r = self.exchange(first, same)
+    if r.code != 403 or not self.client.can_sign_in() {
+      return self.judged(r, first, a_list)
+    }
+    let e = problems.of(self.path, r, self.hidden(first))
+    let used = first[client.TOKEN] ?? ""
+    if not problems.token_ended(e) and not self.client.is_dead(used) {
+      return e
+    }
+    let second = self.client.headers(used)
+    self.judged(self.exchange(second, same)?, second, a_list)
+  }
+
+  private fn judged(self, r: http.Response, headers: Map[String, String], a_list: Bool) -> http.Response! {
+    if r.code >= 200 and r.code < 300 or a_list and problems.is_empty_list(r) {
+      return r
+    }
+    problems.of(self.path, r, self.hidden(headers))
+  }
+
+  /*
+    Sends it, and follows a redirect when it leads where the token may go: a server that
+    stands by sends its clients to the active one in this way.
+  */
+  private fn exchange(self, who: Map[String, String], more: fn(http.Pending) -> http.Pending) -> http.Response! {
+    let c = self.client.settings
+    self.client.wait_turn()
+    var at = "{self.client.place.base}/v1/{self.path}{self.after_path()}"
+    for _ in 0..c.redirects + 1 {
+      var ask = more(self.pending(who))
+      if self.client.place.socket != "" and at.starts_with("{self.client.place.base}/") {
+        ask = ask.over_unix(self.client.place.socket)
+      }
+      let r = ask.send(self.method.text(), at) catch e {
+        return problems.no_answer(self.path, e, self.hidden(who))
+      }
+      self.client.learn(r)
+      match r.code {
+        301, 302, 307, 308 -> {}
+        _ -> return r
+      }
+      let to = r.header_of("location") ?? ""
+      if c.redirects == 0 or to == "" {
+        return Unavailable("vault: {self.path}: the server sent a redirect, which wasn't followed", {"status": "{r.code}"})
+      }
+      at = addresses.follow(at, to, c.redirect_to, c.plain_http)
+    }
+    Unavailable("vault: {self.path}: more than {c.redirects} redirects")
+  }
+
+  private fn pending(self, who: Map[String, String]) -> http.Pending {
+    var ask = self.client.pending().with_headers(who).with_headers(self.extra)
+    if self.timeout_ms > 0 {
+      ask = ask.timeout(self.timeout_ms)
+    }
+    self.body_type == "" ? ask : ask.with_bytes(self.body, self.body_type)
+  }
+
+  private fn after_path(self) -> String {
+    if self.pairs.len() == 0 {
+      return ""
+    }
+    "{self.path.contains("?") ? "&" : "?"}{self.pairs.join("&")}"
+  }
+
+  /*
+    What no message has: the token, the codes, and what was sent. A server, or a proxy on
+    the way, can repeat all of it.
+  */
+  private fn hidden(self, headers: Map[String, String]) -> List[String] {
+    var out = self.secrets
+    out.push(headers[client.TOKEN] ?? "")
+    out.append(self.client.secrets())
+    if self.open or self.body.len() == 0 {
+      return out
+    }
+    let text = self.body.to_string_lossy()
+    match jsonvalue.parse(text) {
+      ok(tree) -> collect(tree, out)
+      err(_) -> {
+        out.push(text)
+        out
+      }
+    }
+  }
+
+  // What the tracer hears, by OpenTelemetry's names. Never the parameters.
+  private fn about(self) -> List[String] {
+    [
+      "rpc.system",
+      "vault",
+      "http.request.method",
+      self.method.text(),
+      "server.address",
+      self.client.place.base,
+      "url.path",
+      "/v1/{self.path}",
+      "vault.namespace",
+      self.client.settings.namespace
+    ]
+  }
+}
+
+private type Keys {
+  keys: List[String]? = none
+}
+
+private fn same(ask: http.Pending) -> http.Pending {
+  ask
+}
+
+// Every text and number in a tree of JSON, added to `found`. Names aren't secret.
+private fn collect(tree: jsonvalue.Value, found: List[String]) -> List[String] {
+  var out = found
+  match tree.as_string() {
+    some(text) -> {
+      if text != "" {
+        out.push(text)
+      }
+      return out
+    }
+    none -> {}
+  }
+  match tree.number_text() {
+    some(n) -> {
+      out.push(n)
+      return out
+    }
+    none -> {}
+  }
+  for v in tree.items() {
+    out = collect(v, out)
+  }
+  out
+}
+
+// JSON without the names whose value is null, however deep.
+private fn without_nulls(text: String) -> String! {
+  bare(jsonvalue.parse(text)?).encode()
+}
+
+private fn bare(v: jsonvalue.Value) -> jsonvalue.Value {
+  if not v.is_object() {
+    return v
+  }
+  var out = jsonvalue.empty_object()
+  for name in v.keys() {
+    match v.get(name) {
+      some(x) -> {
+        if not x.is_null() {
+          out = out.with(name, bare(x))
+        }
+      }
+      none -> {}  // can't happen: the name is one of its own
+    }
+  }
+  out
+}
+
+private fn happened(got: http.Response!) -> List[String] {
+  match got {
+    ok(r) -> ["http.response.status_code", "{r.code}"]
+    err(e) -> {
+      var out = ["error.type", e.fields["status"] ?? "no answer", "error.message", e.message]
+      for name in ["status", "tries"] {
+        match e.fields[name] {
+          some(value) -> {
+            out.push(name == "status" ? "http.response.status_code" : "vault.{name}")
+            out.push(value)
+          }
+          none -> {}
+        }
+      }
+      out
+    }
+  }
+}

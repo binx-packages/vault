@@ -1,0 +1,51 @@
+/*
+  source: the ways to sign in. Each is a type with one function, and you can write your
+  own.
+*/
+
+import calls.answer.{Auth}
+import calls.client.{Client}
+import signin.secret.{Hidden}
+
+// What a client does before its first call.
+enum Ready {
+  // Signs in when a token is needed.
+  Asks
+
+  // Has a token, and nothing else to do.
+  Already(token: Hidden)
+
+  // Calls without a token: an agent on this computer adds one.
+  Nobody
+}
+
+/*
+  A way to get a token. For one of your own:
+
+    type FromShop implements vault.SignIn {
+      fn sign_in(self, door: vault.Client) -> vault.Auth! {
+        door.sign_in_at("auth/shop/login", Proof(...))
+      }
+    }
+
+  `door` is the client before it has a token: `sign_in_at(path, value)` sends what proves
+  who you are, and reads the token that comes back. It's called when a token is needed,
+  not for each call, and in a process of its own.
+*/
+interface SignIn {
+  fn sign_in(self, door: Client) -> Auth!
+
+  // Whether it can be done again when the token ends. Not with a token that was given.
+  fn again(self) -> Bool {
+    true
+  }
+
+  // Whether the token is this client's alone, so that `close()` may revoke it.
+  fn owns(self) -> Bool {
+    true
+  }
+
+  fn ready(self) -> Ready {
+    Asks
+  }
+}

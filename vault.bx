@@ -1,0 +1,195 @@
+/*
+  vault: a client for HashiCorp Vault and for OpenBao, for programs that keep their
+  passwords, keys and certificates there.
+
+    import vault
+
+    type Login {
+      user: String
+      #[Sensitive]
+      password: String
+    }
+
+    fn main() -> ! {
+      let client = vault.connect()                      // VAULT_ADDR, VAULT_TOKEN
+      let shop: Login = client.kv("secret").read("shop/db")
+      print("signing in as {shop.user}")
+    }
+
+  The rest is in folders: core/ (names, settings, failures, addresses), calls/ (the
+  client, its requests and answers), signin/ (the ways to sign in), keeping/ (tokens and
+  leases that stay good), secrets/ (the engines), system/ (running a Vault).
+*/
+
+import core.addresses
+import core.surroundings
+import env
+
+export calls.answer.{Answer, Auth, Wrapped}
+export calls.client.{Client}
+export calls.request.{Request}
+export core.kinds.{AuditKind, AuthMethod, Capability, Engine, Exported, HashName, KeyPlace, KeyType, Marshaling, Method, PkiKeyType, PolicyKind, RsaSignature, SshCertificate, State, TotpAlgorithm, WhenBehind}
+export core.names.{path}
+export core.problems.{is_deleted, token_ended, was_opened}
+export core.settings.{Factor, Settings}
+export keeping.lease.{Kept}
+export secrets.amazon.{Amazon, AmazonKeys, AmazonRole, AmazonRoot}
+export secrets.cubbyhole.{Cubbyhole}
+export secrets.database.{Connection, Credentials, Database, DatabaseRole, StaticRole}
+export secrets.identity.{Alias, Entity, Group, Identity}
+export secrets.kv.{KeyAbout, KeyRules, Kv, Secret, Version}
+export secrets.kv1.{Kv1}
+export secrets.pki.{Authority, AuthorityUrls, Certificate, CertificateInfo, CertificateRequest, NewAuthority, Pki, PkiRole}
+export secrets.ssh.{Ssh, SshOtp, SshRequest, SshRole, SshSigned}
+export secrets.totp.{NewTotpKey, Totp, TotpKey, TotpUrl}
+export secrets.transit.{Around, DataKey, KeyChange, KeyInfo, NewKey, Signing, ToDecrypt, ToEncrypt, ToVerify, Transit}
+export signin.browser.{Browser}
+export signin.clouds.{AwsIam, AwsKeys, AzureMachine, GoogleMachine, aws_keys_from_env}
+export signin.passwords.{AppRole, GithubToken, NameAndPassword}
+export signin.proofs.{OwnCertificate, SignedToken}
+export signin.secret.{From, text}
+export signin.source.{SignIn}
+export signin.tokens.{FixedToken, KeptToken, NoSignIn}
+export system.auth_mount.{AppRoleRole, AuthMount, SecretId, SecretIdRequest, TokenRules}
+export system.leases.{LeaseInfo, Leases}
+export system.sys.{Audit, Health, InitKeys, InitRequest, Leader, Mount, MountConfig, MountTuning, NewAudit, NewMount, NewPolicy, Plugin, Policy, RaftPeer, RateLimit, RekeyStatus, RootGeneration, SealStatus, Sys}
+export system.tokens.{NewToken, TokenInfo, TokenRole, Tokens}
+
+// ================================================================ clients
+
+/*
+  A client as Vault's own tools make one: the address of VAULT_ADDR (this computer when
+  there's none), and the token of VAULT_TOKEN, or the one that `vault login` left in
+  ~/.vault-token. The token is renewed while the program runs.
+*/
+fn connect() -> client.Client! {
+  connect_with(Settings())
+}
+
+// The same with settings. What the variables say comes first.
+fn connect_with(settings: Settings) -> client.Client! {
+  client(surroundings.address(), own_token(), surroundings.complete(settings)?)
+}
+
+private fn own_token() -> SignIn {
+  if surroundings.value("TOKEN") != "" {
+    return KeptToken(secret.FromFunction(fn() => surroundings.value("TOKEN")))
+  }
+
+  // An agent has a token of its own.
+  if surroundings.has_agent() {
+    return NoSignIn()
+  }
+  KeptToken(secret.FromFile("{env.get("HOME") ?? ""}/.vault-token"))
+}
+
+/*
+  A client for one server, with a way to sign in. It reads no variable: what isn't in
+  `settings` is as they say it is.
+
+    let client = vault.client(
+      "https://vault.example.qc.ca:8200",
+      vault.app_role(vault.text(role_id), vault.FromFile("/run/secrets/secret-id")),
+      vault.Settings(namespace: "montreal")
+    )
+
+  It signs in at the first call that needs it.
+*/
+fn client(address: String, sign_in: SignIn, settings: Settings) -> client.Client! {
+  client.make(addresses.read(address, settings.plain_http)?, sign_in, settings)
+}
+
+// ================================================================ ways to sign in
+
+// A token as it is: nobody renews it.
+fn token(given: String) -> FixedToken {
+  FixedToken(secret.Hidden(given))
+}
+
+// A token that is renewed while the program runs, and read again when it ends.
+fn kept_token(from: From) -> KeptToken {
+  KeptToken(from)
+}
+
+// No token, for what needs none.
+fn no_token() -> NoSignIn {
+  NoSignIn()
+}
+
+// AppRole: the role's id, and its secret id.
+fn app_role(role_id: From, secret_id: From) -> AppRole {
+  passwords.app_role(role_id, secret_id)
+}
+
+/*
+  The same with a secret id that came wrapped: `token` opens it, once. When somebody opened
+  it on the way, signing in fails, and `vault.was_opened(e)` says so.
+*/
+fn app_role_wrapped(role: String, role_id: From, token: From) -> AppRole {
+  passwords.app_role_wrapped(role, role_id, token)
+}
+
+fn userpass(user: String, password: From) -> NameAndPassword {
+  NameAndPassword(user, password, "userpass")
+}
+
+fn ldap(user: String, password: From) -> NameAndPassword {
+  NameAndPassword(user, password, "ldap")
+}
+
+fn radius(user: String, password: From) -> NameAndPassword {
+  NameAndPassword(user, password, "radius")
+}
+
+fn okta(user: String, password: From) -> NameAndPassword {
+  NameAndPassword(user, password, "okta")
+}
+
+// With a personal token of GitHub.
+fn github(token: From) -> GithubToken {
+  GithubToken(token)
+}
+
+// As a pod of Kubernetes, with the token that Kubernetes puts in it.
+fn kubernetes(role: String) -> SignedToken {
+  SignedToken(role, secret.FromFile(proofs.POD_TOKEN), "kubernetes")
+}
+
+// With a token that another system signed.
+fn jwt(role: String, token: From) -> SignedToken {
+  SignedToken(role, token, "jwt")
+}
+
+// With this program's own certificate, the one in the settings.
+fn own_certificate(role: String) -> OwnCertificate {
+  OwnCertificate(role)
+}
+
+// As the account or the role of AWS that has these keys.
+fn aws_iam(role: String, keys: fn() -> AwsKeys!) -> AwsIam {
+  AwsIam(role, keys)
+}
+
+// As the machine of Google that this runs on.
+fn google_machine(role: String) -> GoogleMachine {
+  GoogleMachine(role)
+}
+
+// As an account of Google, with a token that it signed for "vault/ROLE".
+fn google(role: String, token: From) -> SignedToken {
+  SignedToken(role, token, "gcp")
+}
+
+// As the machine of Azure that this runs on.
+fn azure_machine(role: String) -> AzureMachine {
+  AzureMachine(role)
+}
+
+/*
+  A person, with their browser. `show` gets the address of the page to open:
+
+    vault.browser("staff", fn(page) { print("Open {page}") })
+*/
+fn browser(role: String, show: fn(String)) -> Browser {
+  Browser(role, "oidc", show)
+}

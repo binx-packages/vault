@@ -1,0 +1,173 @@
+/*
+  browser: a person signs in with their browser (OpenID Connect). For programs that a
+  person runs: the browser opens the company's sign-in page, and comes back to a small
+  server on this computer with a code, which Vault turns into a token.
+*/
+
+import calls.answer.{Auth}
+import calls.client.{Client}
+import core.kinds
+import core.names
+import crypto
+import net
+import process
+import signin.source.{SignIn}
+import time
+import url
+
+private type AuthUrlBody {
+  role: String
+  redirect_uri: String
+  client_nonce: String
+}
+
+private type AuthUrl {
+  auth_url: String = ""
+}
+
+// What the browser brought back.
+private type Came {
+  code: String
+  state: String
+  id_token: String
+}
+
+type Browser implements SignIn {
+  role: String = ""
+  mount: String = "oidc"
+
+  // Shows the page's address to the person, or opens it. The program decides how.
+  show: fn(String)
+
+  // The port of the small server. The role has to allow
+  // http://localhost:8250/oidc/callback.
+  port: Int = 8250
+
+  // How long the person has.
+  wait_ms: Int = 300_000
+
+  fn at(self, mount: String) -> Browser {
+    var s = self
+    s.mount = mount
+    s
+  }
+
+  fn on_port(self, port: Int) -> Browser {
+    var s = self
+    s.port = port
+    s
+  }
+
+  fn within(self, ms: Int) -> Browser {
+    var s = self
+    s.wait_ms = ms
+    s
+  }
+
+  // Once a person signed in, the token is renewed; when it can't be any more, the page
+  // is shown again only if the program says so by making a new client.
+  fn again(self) -> Bool {
+    false
+  }
+
+  fn sign_in(self, door: Client) -> Auth! {
+    let mount = names.several("the mount", self.mount)
+    let nonce = crypto.random_bytes(20).hex()
+    let back = "http://localhost:{self.port}/oidc/callback"
+
+    // The server is there before the page is: nobody else can take its place.
+    let listener = net.listen_on("127.0.0.1", self.port) catch e {
+      return Unavailable("vault: the browser can't come back to port {self.port}: {e.message}")
+    }
+    let got: Came! = self.ask(door, mount, nonce, back, listener)
+    listener.close_listener()
+    let came = got?
+
+    let r = door.request(kinds.Get, "auth/{mount}/oidc/callback").query("state", came.state).secret_query("code", came.code)
+    let whole = came.id_token == "" ? r : r.secret_query("id_token", came.id_token)
+    door.signed_in(whole.secret_query("client_nonce", nonce).tries(1))
+  }
+
+  private fn ask(self, door: Client, mount: String, nonce: String, back: String, listener: net.Listener) -> Came! {
+    let ask = door.request(kinds.Post, "auth/{mount}/oidc/auth_url").json(AuthUrlBody(self.role, back, nonce))
+    let a: AuthUrl = ask.read()
+    if a.auth_url == "" {
+      return Unauthorized("vault: this role can't sign in with the browser: Vault gave no page. Is {back} allowed for it?")
+    }
+    if not a.auth_url.starts_with("https://") and not a.auth_url.starts_with("http://localhost") and not a.auth_url.starts_with("http://127.0.0.1") {
+      return Forbidden("vault: the sign-in page isn't one of https://, so it isn't shown")
+    }
+    let state = parameter(a.auth_url.slice((a.auth_url.find("?") ?? -1) + 1, a.auth_url.len()), "state")
+
+    let box: Channel[Came] = channel(1)
+    let limits = net.Limits(connections: 32)
+    let server = spawn listener.serve(fn(c) { answer(c, state, box) }, limits)
+    let show = self.show
+    show(a.auth_url)
+    let came = box.receive_within(self.wait_ms).value()
+
+    // The page that says "you can close this" gets there first.
+    time.sleep(100)
+    process.stop(server)
+    match came {
+      some(c) -> c
+      none -> Unavailable("vault: nobody signed in with the browser in time")
+    }
+  }
+}
+
+/*
+  What the browser asked. Any page in it can send it here, so only the answer with the
+  state of this sign-in counts: otherwise somebody could sign this program in as
+  themselves.
+*/
+private fn answer(c: net.Conn, state: String, box: Channel[Came]) {
+  let q = asked(c)
+  let code = parameter(q, "code")
+  let id_token = parameter(q, "id_token")
+  let ours = state != "" and crypto.equal(parameter(q, "state").to_bytes(), state.to_bytes())
+  if not ours {
+    say(c, "400 Bad Request", "This isn't the sign-in that was asked for.")
+  } else if code == "" and id_token == "" {
+    say(c, "400 Bad Request", "The sign-in didn't work.")
+  } else {
+    say(c, "200 OK", "Signed in. You can close this page.")
+    box.send(Came(code, state, id_token))
+  }
+}
+
+private fn say(c: net.Conn, status: String, text: String) {
+  let head = "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {text.len()}"
+  let _ = c.write("{head}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{text}")
+  c.close()
+}
+
+// What follows the ? of a request for the page that the browser comes back to, "" for any
+// other. A request that is long, or slow, isn't one.
+private fn asked(c: net.Conn) -> String {
+  var got = ""
+  while not got.contains("\r\n\r\n") {
+    match c.read_within(5_000) {
+      some(more) -> got += more
+      none -> return ""
+    }
+    if got.len() > 32_768 {
+      return ""
+    }
+  }
+  let begin = "GET /oidc/callback?"
+  if not got.starts_with(begin) {
+    return ""
+  }
+  got.slice(begin.len(), got.find(" ", begin.len()) ?? begin.len())
+}
+
+// A parameter of an address, decoded. "" when it isn't there.
+private fn parameter(query: String, name: String) -> String {
+  for p in url.pairs_in(query) {
+    if p.name == name {
+      return p.value
+    }
+  }
+  ""
+}

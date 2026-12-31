@@ -1,0 +1,194 @@
+/*
+  addresses: which server gets the token.
+
+  An address is compared letter by letter with what is allowed. What has anything strange
+  in its server's name is refused before anybody else reads it: two readers can disagree
+  about which server https://vault.example.qc.ca\@evil.example is.
+*/
+
+import env
+
+// Where a client's calls go.
+type Place {
+  // "https://vault.example.qc.ca:8200", with a path when there's something in front of
+  // Vault, and never a / at the end.
+  base: String
+
+  // The Unix socket it goes through, "" for the network.
+  socket: String = ""
+}
+
+// Reads the address of a server. `plain`: whether http:// may go to another computer.
+fn read(address: String, plain: Bool) -> Place! {
+  if address.starts_with("unix://") {
+    let path = address.slice(7, address.len())
+    if not path.starts_with("/") or path.contains("\0") {
+      return Invalid("vault: a socket's address has its whole path: unix:///run/vault/agent.sock")
+    }
+    return Place("http://localhost", path)
+  }
+
+  let origin = origin_of(address)
+  let rest = address.slice(origin.len(), address.len())
+  if has_strange(rest) or rest.contains("?") or rest.contains("#") or rest.contains("..") {
+    return Invalid("vault: the server's address has something strange in its path")
+  }
+  let place = Place("{normal(origin)}{without_slash(rest)}")
+  check(place.base, plain)
+  place
+}
+
+/*
+  The scheme and the server of an address, as they are written. Invalid for anything but
+  http:// or https:// and a plain name: no name and password, no spaces, no backslash.
+*/
+fn origin_of(address: String) -> String! {
+  let scheme = scheme_of(address)
+  if scheme == "" {
+    return Invalid("vault: the server's address begins with https://, like https://vault.example.qc.ca:8200")
+  }
+  let rest = address.slice(scheme.len(), address.len())
+  let server = rest.slice(0, rest.find_any(["/", "?", "#"]) ?? rest.len())
+  for i in 0..server.len() {
+    let b = server.byte(i)
+    let fine = is_letter_or_digit(b) or b == 45 or b == 46 or b == 58 or b == 91 or b == 93 or b == 95
+    if not fine {
+      return Invalid("vault: the server's address has something strange in the server's name")
+    }
+  }
+  if server == "" {
+    return Invalid("vault: the server's address has no server in it")
+  }
+  "{scheme}{server}"
+}
+
+private fn scheme_of(address: String) -> String {
+  let start = address.slice(0, address.len() < 8 ? address.len() : 8).lower()
+  if start == "https://" {
+    return "https://"
+  }
+  start.starts_with("http://") ? "http://" : ""
+}
+
+// In small letters, and without the port that everybody uses.
+fn normal(origin: String) -> String {
+  let small = origin.lower()
+  let usual = small.starts_with("https://") ? ":443" : ":80"
+  small.ends_with(usual) ? small.slice(0, small.len() - usual.len()) : small
+}
+
+/*
+  Whether the token may go there. Everybody between two computers can read what goes over
+  http://, so that's only for this computer, or when the program says so.
+*/
+fn check(base: String, plain: Bool) -> ! {
+  if base.starts_with("https://") {
+    return
+  }
+  if not plain and not is_here(base) {
+    return Invalid(
+      "vault: {base} would send the token where everybody on the way can read it. Use https://, or say that it's right: Settings(plain_http: true)",
+      { "address": base }
+    )
+  }
+
+  // A proxy is another computer, also for an address on this one.
+  if not plain and is_proxied(host_of(base)) {
+    return Invalid(
+      "vault: HTTP_PROXY would get the token for {base}, readable. Put {host_of(base)} in NO_PROXY",
+      { "address": base }
+    )
+  }
+}
+
+/*
+  Whether a plain request to this host would go through a proxy. BinX's client looks at
+  the same variables, and has no way to go around them.
+*/
+fn is_proxied(host: String) -> Bool {
+  if (env.get("HTTP_PROXY") ?? env.get("http_proxy") ?? "") == "" {
+    return false
+  }
+  for entry in (env.get("NO_PROXY") ?? env.get("no_proxy") ?? "").split(",") {
+    let whole = entry.trim().lower()
+    let name = whole.starts_with(".") ? whole.slice(1, whole.len()) : whole
+    if whole == "*" or name != "" and (host == name or host.ends_with(".{name}")) {
+      return false
+    }
+  }
+  true
+}
+
+// Whether an address is on this computer, where nobody is on the way.
+fn is_here(base: String) -> Bool {
+  let host = host_of(base)
+  host == "localhost" or host == "127.0.0.1" or host == "::1"
+}
+
+// The server's name of an address that `origin_of` has seen, without its port.
+fn host_of(base: String) -> String {
+  let rest = base.slice((base.find("://") ?? -3) + 3, base.len())
+  let server = rest.slice(0, rest.find("/") ?? rest.len())
+  if server.starts_with("[") {
+    return server.slice(1, server.find("]") ?? server.len())
+  }
+  server.slice(0, server.find(":") ?? server.len())
+}
+
+// ================================================================ redirects
+
+/*
+  Where a redirect leads, when the token may go there: to the same server, or to one of
+  `allowed`, and never from https:// to http://. The failure says which server it wanted,
+  and how to allow it.
+*/
+fn follow(from: String, location: String, allowed: List[String], plain: Bool) -> String! {
+  let here = normal(origin_of(from)?)
+  if has_strange(location) {
+    return Invalid("vault: the server sent a redirect with something strange in it")
+  }
+
+  // A path on the same server. "//evil.example/" isn't one.
+  if location.starts_with("/") and not location.starts_with("//") {
+    return "{here}{location}"
+  }
+
+  let there = normal(origin_of(location)?)
+  if here.starts_with("https://") and not there.starts_with("https://") {
+    return Forbidden(
+      "vault: {here} redirects to {there}, where everybody on the way could read the token",
+      { "redirect": there }
+    )
+  }
+  let known = allowed.map(fn(a) => normal(without_slash(a)))
+  if there != here and not known.contains(there) {
+    return Forbidden(
+      "vault: {here} redirects to {there}, another server, which would get the token. If it's one of yours, allow it: Settings(redirect_to: [\"{there}\"])",
+      { "redirect": there }
+    )
+  }
+  check(there, plain)
+  let at = origin_of(location)?.len()
+  "{there}{location.slice(at, location.len())}"
+}
+
+// ================================================================ small pieces
+
+fn without_slash(text: String) -> String {
+  text.ends_with("/") ? text.slice(0, text.len() - 1) : text
+}
+
+// Spaces, line breaks, other control characters, backslashes.
+fn has_strange(text: String) -> Bool {
+  for i in 0..text.len() {
+    let b = text.byte(i)
+    if b <= 32 or b == 127 or b == 92 {
+      return true
+    }
+  }
+  false
+}
+
+fn is_letter_or_digit(b: Int) -> Bool {
+  b >= 97 and b <= 122 or b >= 65 and b <= 90 or b >= 48 and b <= 57
+}

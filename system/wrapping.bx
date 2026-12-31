@@ -1,0 +1,66 @@
+/*
+  wrapping: answers that are kept in Vault and opened once.
+*/
+
+import calls.answer.{Answer, Wrapped}
+import calls.client.{Client}
+import core.addresses
+import core.kinds
+import core.problems
+
+private type TokenBody {
+  #[Sensitive]
+  token: String
+}
+
+private type LookedUp {
+  creation_path: String = ""
+  creation_time: String = ""
+  creation_ttl: Int = 0
+}
+
+// What a wrapping token is for. It stays closed.
+fn look(client: Client, token: String) -> Wrapped! {
+  let r = client.without_token().request(kinds.Post, "sys/wrapping/lookup").json(TokenBody(token)).safe_to_repeat()
+  let a: LookedUp = r.read()
+  Wrapped(token, seconds: a.creation_ttl, created_at: a.creation_time, path: a.creation_path)
+}
+
+/*
+  Opens it when it comes from the right call. Somebody on the way who opened the real one
+  could wrap a secret of their own, but not say that it came from another path.
+*/
+fn unwrap(client: Client, token: String, from: String) -> Answer! {
+  if from == "" {
+    return Invalid("vault: where does it come from? Say the path of the call, or use unwrap_unchecked")
+  }
+  let w = look(client, token)
+  if addresses.without_slash(w.path) != addresses.without_slash(from) {
+    return Forbidden(
+      "vault: this wrapped secret comes from {problems.cut(w.path)}, not from {from}: somebody may have changed it on the way",
+      { "wrapped": "changed" }
+    )
+  }
+  open(client, token)
+}
+
+/*
+  Once, and never again by itself: when the answer is lost, so is the secret, and trying
+  again would only say that somebody opened it.
+*/
+fn open(client: Client, token: String) -> Answer! {
+  client.with_token(token)?.request(kinds.Post, "sys/wrapping/unwrap").hide([token]).tries(1).send() catch Unauthorized(e) {
+    // For Vault, a wrapping token that was used is a token that doesn't exist.
+    var fields = e.fields
+    fields["wrapped"] = "opened"
+    return Forbidden("{e.message}: somebody may have opened it before you", fields)
+  }
+}
+
+fn again(client: Client, token: String) -> Wrapped! {
+  let r = client.without_token().request(kinds.Post, "sys/wrapping/rewrap").json(TokenBody(token)).tries(1)
+  match r.send()?.wrapped {
+    some(w) -> w
+    none -> Failed("vault: the wrapped secret's new token didn't come")
+  }
+}

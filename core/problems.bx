@@ -1,0 +1,252 @@
+/*
+  problems: an answer that says it went wrong, as a failure that a program can match on.
+
+    kind            what Vault said
+    Unauthorized    403 with a token that has ended or doesn't exist, a sign-in that was
+                    refused, no token at all
+    Forbidden       403: the token's policies don't allow it
+    NotFound        404
+    Conflict        a version that isn't the one you said (check-and-set), a name in use
+    Invalid         the other 4xx
+    Unavailable     412 (this server is behind), 429 (too many), 5xx (sealed, starting,
+                    no active server), no answer
+    Failed          501 (Vault isn't initialized), and what makes no sense
+
+  The fields of the failure:
+    status        404
+    retry_ms      how long to wait, when Vault says
+    not_done      "yes": Vault refused before it did anything, so doing it again is safe
+    token         "ended": the token isn't good any more
+    redirect      the other server that a redirect wanted
+    deleted       when this version of a secret was deleted, and `destroyed`: "true"
+    wrapped       "opened": a wrapped secret that somebody opened before, or that ended
+    tries         how many there were
+*/
+
+import http
+import json
+import jsonvalue
+import retry
+
+// The most of a text from outside that goes in a message or a field, and how many of
+// Vault's reasons.
+let LONGEST = 1_000
+let MOST_REASONS = 10
+
+// ================================================================ an answer that isn't good
+
+/*
+  The failure of an answer whose status isn't good. `what` begins the message:
+  "secret/data/shop". Words in `secrets` never get into it.
+*/
+fn of(what: String, r: http.Response, secrets: List[String]) -> Error {
+  let said = reasons(r.body)
+  let why = said.len() == 0 ? usual_reason(r.code) : cut(clean(said.join("; "), secrets))
+  var fields = {"status": "{r.code}"}
+  match retry.wait_of(r.header_of("retry-after") ?? "") {
+    some(ms) -> fields["retry_ms"] = "{ms}"
+    none -> {}
+  }
+  if r.code == 404 {
+    fields = with_deleted(r.body, fields)
+  }
+
+  // The words are looked for in what Vault said, not in what the message became.
+  make(r.code, said.join("; ").lower(), "vault: {what}: {why} ({r.code})", fields)
+}
+
+// The failure of a request that got no answer, or one that can't be used: its kind stays.
+fn no_answer(what: String, e: Error, secrets: List[String]) -> Error {
+  var out = e
+  out.message = "vault: {what}: no answer to use: {cut(clean(e.message, secrets))}"
+
+  // It never left: nothing was done.
+  if e.message.starts_with("could not connect to") or e.message.starts_with("can't connect to") {
+    out.fields["not_done"] = "yes"
+  }
+  out
+}
+
+// What a status means when Vault doesn't say.
+private fn usual_reason(status: Int) -> String {
+  match status {
+    400 -> "the request isn't right"
+    403 -> "it isn't allowed"
+    404 -> "there's nothing there"
+    405 -> "that can't be done with this path"
+    412 -> "this server hasn't heard of the last change yet"
+    429 -> "too many calls"
+    472, 473, 474 -> "this server isn't the active one"
+    501 -> "Vault isn't initialized"
+    503 -> "Vault is sealed, or not ready"
+    _ -> "status {status}"
+  }
+}
+
+private fn make(status: Int, said: String, message: String, given: Map[String, String]) -> Error {
+  var fields = given
+  match status {
+    400 -> {
+      if said.contains("missing client token") {
+        return Unauthorized("{message}: sign in first", fields)
+      }
+      // Key/value version 2, and a mount or a policy that's there already.
+      if said.contains("check-and-set parameter did not match") or said.contains("already in use") {
+        return Conflict(message, fields)
+      }
+      if said.contains("wrapping token is not valid") {
+        fields["wrapped"] = "opened"
+        return Forbidden("{message}: somebody may have opened it before you", fields)
+      }
+      Invalid(message, fields)
+    }
+    401 -> Unauthorized(message, fields)
+    403 -> {
+      if said.contains("invalid token") or said.contains("bad token") {
+        fields["token"] = "ended"
+        return Unauthorized(message, fields)
+      }
+      Forbidden(message, fields)
+    }
+    404 -> NotFound(message, fields)
+    409 -> Conflict(message, fields)
+    412, 429, 503 -> {
+      fields["not_done"] = "yes"
+      Unavailable(message, fields)
+    }
+    501 -> Failed(message, fields)
+    _ -> {
+      if status >= 500 {
+        Unavailable(message, fields)
+      } else if status >= 400 {
+        Invalid(message, fields)
+      } else {
+        Failed(message, fields)
+      }
+    }
+  }
+}
+
+/*
+  Vault's errors are always {"errors": ["...", "..."]}. A 404 can have "warnings" that say
+  more, or a "data" with what's known about a deleted version. A proxy says anything else.
+*/
+private fn reasons(body: String) -> List[String] {
+  let tree = jsonvalue.parse_with(body, jsonvalue.Options(max_depth: 50, max_size: 1_048_576)) catch _ {
+    let text = body.trim()
+    // A page of HTML says nothing in a message.
+    return text == "" or text.starts_with("<") ? [] : [text]
+  }
+  var out: List[String] = []
+  for name in ["errors", "warnings"] {
+    for e in (tree.get(name) ?? jsonvalue.empty_object()).items() {
+      let text = (e.as_string() ?? "").trim()
+      if text != "" and out.len() < MOST_REASONS {
+        out.push(text)
+      }
+    }
+  }
+  out
+}
+
+private type DeletedVersion {
+  deletion_time: String? = none
+  destroyed: Bool? = none
+}
+
+private type DeletedData {
+  metadata: DeletedVersion? = none
+}
+
+private type DeletedAnswer {
+  data: DeletedData? = none
+}
+
+// A deleted version of a secret is a 404 that still says what's known about it.
+private fn with_deleted(body: String, given: Map[String, String]) -> Map[String, String] {
+  let a: DeletedAnswer = json.decode(body) catch _ {
+    return given
+  }
+  let nothing = DeletedVersion()
+  let v = (a.data ?? DeletedData()).metadata ?? nothing
+  var fields = given
+  if (v.deletion_time ?? "") != "" {
+    fields["deleted"] = cut(v.deletion_time ?? "")
+  }
+  if v.destroyed ?? false {
+    fields["destroyed"] = "true"
+  }
+  fields
+}
+
+// Whether a 404 is Vault's way to say that a list is empty.
+fn is_empty_list(r: http.Response) -> Bool {
+  r.code == 404 and reasons(r.body).len() == 0 and r.body.contains("\"errors\"")
+}
+
+// ================================================================ texts for messages
+
+/*
+  `text` without these secrets: a server, or a proxy on the way, can repeat what it was
+  sent, and messages go to logs. The longest go first, or a short one inside a long one
+  would leave the rest of it. One of three letters isn't a secret, and would make holes in
+  every word.
+*/
+fn clean(text: String, secrets: List[String]) -> String {
+  var all: List[String] = []
+  for s in secrets {
+    if s.len() > 3 {
+      all.push(s)
+
+      // As it's written inside JSON, and as Vault writes that.
+      let quoted = jsonvalue.string(s).encode()
+      let inside = quoted.slice(1, quoted.len() - 1)
+      for form in [inside, inside.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")] {
+        if form != s {
+          all.push(form)
+        }
+      }
+    }
+  }
+  all.sort_with(fn(a, b) => a.len() > b.len())
+  var out = text
+  for s in all {
+    out = out.replace(s, "[hidden]")
+  }
+  out
+}
+
+// A text from outside on one line, without control characters, and not longer than
+// LONGEST.
+fn cut(text: String) -> String {
+  var line = text.replace("\r", " ").replace("\n", " ").replace("\t", " ").replace("\u{1b}", " ")
+  if line.len() <= LONGEST {
+    return line
+  }
+  var end = LONGEST
+  while line.byte(end) >= 128 and line.byte(end) < 192 {
+    end -= 1
+  }
+  "{line.slice(0, end)}..."
+}
+
+// ================================================================ asking a failure
+
+// Whether the token isn't good any more, as Vault said it.
+fn token_ended(e: Error) -> Bool {
+  (e.fields["token"] ?? "") == "ended"
+}
+
+/*
+  Whether a wrapped secret was opened by somebody else, or has ended. Treat what was in it
+  as known to a stranger until you know better.
+*/
+fn was_opened(e: Error) -> Bool {
+  (e.fields["wrapped"] ?? "") != ""
+}
+
+// Whether a version of a secret was there, and was deleted. `undelete` brings it back,
+// unless it was destroyed (e.fields["destroyed"]).
+fn is_deleted(e: Error) -> Bool {
+  e.fields.has("deleted") or e.fields.has("destroyed")
+}

@@ -1,0 +1,101 @@
+/*
+  tokens: signing in with a token that somebody gave.
+*/
+
+import calls.answer.{Auth}
+import calls.client.{Client}
+import core.kinds
+import signin.secret.{From, Hidden}
+import signin.source.{Ready, SignIn}
+
+// A token as it is. Nobody asks Vault about it, and nobody renews it.
+type FixedToken implements SignIn {
+  token: Hidden
+
+  fn sign_in(self, _door: Client) -> Auth! {
+    Auth(self.token.text)
+  }
+
+  fn again(self) -> Bool {
+    false
+  }
+
+  fn owns(self) -> Bool {
+    false
+  }
+
+  fn ready(self) -> Ready {
+    source.Already(self.token)
+  }
+}
+
+/*
+  A token that is renewed while the program runs. From a file, it's read again when it
+  ends: Vault's agent keeps one there.
+*/
+type KeptToken implements SignIn {
+  from: From
+
+  fn sign_in(self, door: Client) -> Auth! {
+    let text = secret.read(self.from, "the token", door.settings.max_file)
+    let ask = door.with_token(text)?.request(kinds.Get, "auth/token/lookup-self")
+    let info: Found = ask.read() catch Forbidden {
+      // Its policies don't let it look at itself. It's used as it is: what it may do,
+      // each call will say.
+      return Auth(text)
+    }
+    Auth(
+      text,
+      info.accessor,
+      info.policies ?? [],
+      info.meta ?? {},
+      answer.seconds_of(info.ttl),
+      info.renewable ?? false,
+      info.type,
+      info.entity_id,
+      info.orphan,
+      info.num_uses
+    )
+  }
+
+  fn again(self) -> Bool {
+    match self.from {
+      Given(_) -> false
+      _ -> true
+    }
+  }
+
+  // It was there before this program.
+  fn owns(self) -> Bool {
+    false
+  }
+}
+
+private type Found {
+  accessor: String = ""
+  policies: List[String]? = none
+  meta: Map[String, String]? = none
+  ttl: Int = 0
+  renewable: Bool? = none
+  type: String = ""
+  entity_id: String = ""
+  orphan: Bool = false
+  num_uses: Int = 0
+}
+
+// No token at all, for what needs none, and for an agent that adds its own.
+type NoSignIn implements SignIn {
+  private nothing: Bool = true
+
+  fn sign_in(self, _door: Client) -> Auth! {
+    Unauthorized("vault: this client has no token")
+  }
+
+  fn again(self) -> Bool {
+    false
+  }
+
+  fn ready(self) -> Ready {
+    source.Nobody
+  }
+}

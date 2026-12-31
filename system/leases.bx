@@ -1,0 +1,85 @@
+/*
+  leases: secrets that end. `keep` of a request looks after one by itself; this is for
+  looking after them by hand, and for taking back what others have.
+*/
+
+import calls.answer.{Answer}
+import calls.client.{Client}
+import core.kinds
+import core.names
+
+type LeaseInfo {
+  id: String = ""
+  issue_time: String = ""
+
+  // "" when it doesn't end.
+  expire_time: String? = none
+  renewable: Bool = false
+
+  // Seconds left.
+  ttl: Int = 0
+}
+
+private type LeaseId {
+  lease_id: String
+}
+
+private type LeaseIdSync {
+  lease_id: String
+  sync: Bool
+}
+
+private type LeaseRenewal {
+  lease_id: String
+  increment: Int
+}
+
+type Leases {
+  client: Client
+
+  fn look_up(self, lease_id: String) -> LeaseInfo! {
+    self.client.request(kinds.Post, "sys/leases/lookup").open_json(LeaseId(lease_id)).safe_to_repeat().read()
+  }
+
+  // More time. Vault can give less than `seconds`: the answer says how much.
+  fn renew(self, lease_id: String, seconds: Int) -> Answer! {
+    let body = LeaseRenewal(lease_id, seconds)
+    self.client.request(kinds.Post, "sys/leases/renew").open_json(body).safe_to_repeat().send()
+  }
+
+  // Takes a secret back: the password stops working.
+  fn revoke(self, lease_id: String) -> ! {
+    self.end(lease_id, false)
+  }
+
+  // The same, and waits until it's done.
+  fn revoke_now(self, lease_id: String) -> ! {
+    self.end(lease_id, true)
+  }
+
+  private fn end(self, lease_id: String, sync: Bool) -> ! {
+    let r = self.client.request(kinds.Post, "sys/leases/revoke")
+    let _ = r.open_json(LeaseIdSync(lease_id, sync)).safe_to_repeat().send()
+  }
+
+  // Takes back every secret under a path: "database/creds/orders".
+  fn revoke_all(self, prefix: String) -> ! {
+    let _ = self.client.request(kinds.Post, "sys/leases/revoke-prefix/{names.several("the path", prefix)?}").send()
+  }
+
+  // The same, also when what made them can't be reached: Vault forgets them, and they may
+  // go on working there.
+  fn forget_all(self, prefix: String) -> ! {
+    let _ = self.client.request(kinds.Post, "sys/leases/revoke-force/{names.several("the path", prefix)?}").send()
+  }
+
+  // The leases under a path.
+  fn list(self, prefix: String) -> List[String]! {
+    self.client.request(kinds.Get, "sys/leases/lookup/{names.several("the path", prefix)?}").names()
+  }
+
+  // Cleans up leases whose token is gone.
+  fn tidy(self) -> ! {
+    let _ = self.client.request(kinds.Post, "sys/leases/tidy").send()
+  }
+}

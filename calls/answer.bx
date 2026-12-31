@@ -1,0 +1,250 @@
+/*
+  answer: what Vault says. The secret itself is `data`; around it are the lease it lives
+  by, a token when it's a sign-in, or a wrapping token instead of all that.
+*/
+
+import core.problems
+import json
+import jsonvalue
+import time
+
+// A token, and what it's for.
+type Auth {
+  #[Sensitive]
+  token: String
+
+  // Names the token without opening anything: for looking it up, and revoking it.
+  accessor: String = ""
+  policies: List[String] = []
+  metadata: Map[String, String] = {}
+
+  // How long it lives, from when it came. 0: for ever.
+  seconds: Int = 0
+  renewable: Bool = false
+
+  // "service" or "batch".
+  kind: String = ""
+  entity_id: String = ""
+  orphan: Bool = false
+
+  // How many calls it's good for. 0: any number.
+  uses: Int = 0
+}
+
+/*
+  An answer that Vault keeps, and gives once, to whoever has this token. Give the token to
+  somebody: if it was opened before they do it, you both know that a stranger saw it.
+*/
+type Wrapped {
+  #[Sensitive]
+  token: String
+  accessor: String = ""
+
+  // How long it can be opened, from when it was made.
+  seconds: Int = 0
+  created_at: String = ""
+
+  // The path of the call whose answer it is. Whoever opens it says which one it has to be.
+  path: String = ""
+
+  // The accessor of the token in it, when it's a sign-in.
+  token_accessor: String = ""
+}
+
+type Answer {
+  status: Int
+  request_id: String = ""
+
+  // The lease of a secret that ends: a database password, a cloud key. "" for none.
+  lease_id: String = ""
+  lease_seconds: Int = 0
+  renewable: Bool = false
+
+  // What Vault wants you to know, though it did what you asked.
+  warnings: List[String] = []
+
+  auth: Auth? = none
+  wrapped: Wrapped? = none
+
+  // Everything that came, as text.
+  #[Sensitive]
+  body: String = ""
+
+  // When it came, in seconds since 1970.
+  came_at: Int = 0
+
+  // The secret as a type of yours.
+  fn read[T](self) -> T! {
+    read_data(self.body)
+  }
+
+  // The secret, whatever is in it.
+  fn data(self) -> jsonvalue.Value! {
+    tree(self.body)?.get("data") ?? jsonvalue.empty_object()
+  }
+
+  // One value of the secret that is a text. NotFound when there's none with this name.
+  fn text(self, name: String) -> String! {
+    text_in(self.data()?, name)
+  }
+
+  // Seconds until the lease ends. `none`: it has no lease.
+  fn seconds_left(self) -> Int? {
+    if self.lease_id == "" {
+      return none
+    }
+    let left = self.came_at + self.lease_seconds - now()
+    left > 0 ? left : 0
+  }
+
+  // Whether the lease has ended: what's in it doesn't work any more.
+  fn ended(self) -> Bool {
+    (self.seconds_left() ?? 1) == 0
+  }
+}
+
+// ================================================================ reading
+
+/*
+  A lease of ten years is for ever. A number from outside can be anything, and one that's
+  too large would stop the program when it's multiplied.
+*/
+let MOST_SECONDS = 315_360_000
+
+fn seconds_of(n: Int) -> Int {
+  if n < 0 {
+    return 0
+  }
+  n > MOST_SECONDS ? MOST_SECONDS : n
+}
+
+private type AuthJson {
+  client_token: String = ""
+  accessor: String? = none
+  policies: List[String]? = none
+  metadata: Map[String, String]? = none
+  lease_duration: Int = 0
+  renewable: Bool = false
+  token_type: String? = none
+  entity_id: String? = none
+  orphan: Bool? = none
+  num_uses: Int? = none
+}
+
+private type WrapJson {
+  token: String = ""
+  accessor: String? = none
+  ttl: Int = 0
+  creation_time: String? = none
+  creation_path: String? = none
+  wrapped_accessor: String? = none
+}
+
+private type Envelope {
+  request_id: String? = none
+  lease_id: String? = none
+  lease_duration: Int? = none
+  renewable: Bool? = none
+  warnings: List[String]? = none
+  auth: AuthJson? = none
+  wrap_info: WrapJson? = none
+}
+
+// Reads an answer whose status is good. One without a body has nothing to say.
+fn of(status: Int, body: String) -> Answer! {
+  let came = now()
+  if body.trim() == "" {
+    return Answer(status, came_at: came)
+  }
+  let e: Envelope = json.decode(body) catch _ {
+    // What it says stays out of the message: it may be a secret.
+    return Failed("vault: the answer isn't one of Vault's", {"status": "{status}"})
+  }
+  let auth = match e.auth {
+    some(a) -> auth_of(a)
+    none -> none
+  }
+  let wrapped = match e.wrap_info {
+    some(w) -> wrapped_of(w)
+    none -> none
+  }
+  Answer(
+    status,
+    e.request_id ?? "",
+    e.lease_id ?? "",
+    seconds_of(e.lease_duration ?? 0),
+    e.renewable ?? false,
+    e.warnings ?? [],
+    auth,
+    wrapped,
+    body,
+    came
+  )
+}
+
+private fn auth_of(a: AuthJson) -> Auth? {
+  Auth(
+    a.client_token,
+    a.accessor ?? "",
+    a.policies ?? [],
+    a.metadata ?? {},
+    seconds_of(a.lease_duration),
+    a.renewable,
+    a.token_type ?? "",
+    a.entity_id ?? "",
+    a.orphan ?? false,
+    a.num_uses ?? 0
+  )
+}
+
+private fn wrapped_of(w: WrapJson) -> Wrapped? {
+  Wrapped(w.token, w.accessor ?? "", seconds_of(w.ttl), w.creation_time ?? "", w.creation_path ?? "", w.wrapped_accessor ?? "")
+}
+
+private type DataOf[T] {
+  data: T
+}
+
+// The secret of an answer, in one reading.
+fn read_data[T](body: String) -> T! {
+  let all: DataOf[T] = json.decode(body) catch e {
+    return odd(e)
+  }
+  all.data
+}
+
+// The whole answer as a type, for the few paths that have nothing around it.
+fn read_whole[T](body: String) -> T! {
+  let all: T = json.decode(body) catch e {
+    return odd(e)
+  }
+  all
+}
+
+// JSON's messages name fields and kinds, never values.
+fn odd(e: Error) -> Error {
+  Failed("vault: the answer isn't what was expected: {problems.cut(e.message)}")
+}
+
+fn tree(body: String) -> jsonvalue.Value! {
+  if body.trim() == "" {
+    return jsonvalue.empty_object()
+  }
+  jsonvalue.parse_with(body, jsonvalue.Options(max_depth: 100)) catch _ {
+    return Failed("vault: the answer isn't JSON")
+  }
+}
+
+fn text_in(data: jsonvalue.Value, name: String) -> String! {
+  match data.get(name) {
+    some(v) -> match v.as_string() {
+      some(text) -> text
+      none -> Invalid("vault: {name} isn't a text in this secret", {name: "isn't a text"})
+    }
+    none -> NotFound("vault: this secret has no {name}", {name: "is missing"})
+  }
+}
+
+fn now() -> Int {
+  time.now().unix()
+}

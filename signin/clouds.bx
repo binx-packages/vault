@@ -1,0 +1,290 @@
+/*
+  clouds: signing in as the machine, the function or the account that a cloud says this
+  program is. Nothing secret has to be given to it first.
+
+  Google's and Azure's machines ask an address that only answers on that machine. Amazon's
+  way is a request to AWS, signed and not sent: Vault sends it, and AWS says who signed.
+*/
+
+import base64
+import calls.answer.{Auth}
+import calls.client.{Client}
+import core.addresses
+import core.kinds
+import core.names
+import core.problems
+import crypto
+import env
+import http
+import json
+import signin.source.{SignIn}
+import time
+import url
+
+// The machine's own address, and the longest that it may take, or say.
+let MACHINE = "169.254.169.254"
+let MACHINE_MS = 5_000
+let MOST = 1_048_576
+
+// What a machine says about itself. A proxy would be another machine.
+private fn ask_machine(what: String, address: String, headers: Map[String, String]) -> String! {
+  if addresses.is_proxied(MACHINE) {
+    return Invalid("vault: HTTP_PROXY would get this machine's proof of who it is. Put {MACHINE} in NO_PROXY")
+  }
+  let ask = http.timeout(MACHINE_MS).connect_timeout(MACHINE_MS).max_size(MOST).without_redirecting().with_headers(headers)
+  let r = ask.get(address) catch e {
+    return Unavailable("vault: {what}: this machine doesn't say who it is: {problems.cut(e.message)}")
+  }
+  if r.code != 200 {
+    return Unauthorized("vault: {what}: this machine doesn't say who it is: status {r.code}")
+  }
+  r.body.trim()
+}
+
+private type RoleAndJwt {
+  role: String
+  #[Sensitive]
+  jwt: String
+}
+
+// ================================================================ Google
+
+// A machine of Google Compute Engine, or anything of Google's with its own account.
+type GoogleMachine implements SignIn {
+  role: String
+  mount: String = "gcp"
+
+  // Another account of the machine than its first one.
+  account: String = "default"
+
+  fn at(self, mount: String) -> GoogleMachine {
+    var s = self
+    s.mount = mount
+    s
+  }
+
+  fn sign_in(self, door: Client) -> Auth! {
+    let mount = names.several("the mount", self.mount)
+    let account = names.one("the account", self.account)
+    let audience = url.encode("http://vault/{self.role}")
+    let address = "http://{MACHINE}/computeMetadata/v1/instance/service-accounts/{account}/identity?audience={audience}&format=full"
+    let jwt = ask_machine("Google", address, {"Metadata-Flavor": "Google"})
+    door.sign_in_at("auth/{mount}/login", RoleAndJwt(self.role, jwt))
+  }
+}
+
+// ================================================================ Azure
+
+private type AzureToken {
+  #[Sensitive]
+  access_token: String
+}
+
+private type AzureCompute {
+  subscriptionId: String = ""
+  resourceGroupName: String = ""
+  name: String = ""
+  vmScaleSetName: String = ""
+}
+
+private type AzureInstance {
+  compute: AzureCompute = AzureCompute()
+}
+
+private type AzureBody {
+  role: String
+  #[Sensitive]
+  jwt: String
+  subscription_id: String
+  resource_group_name: String
+  vm_name: String
+  vmss_name: String
+}
+
+// A machine of Azure with an identity of its own.
+type AzureMachine implements SignIn {
+  role: String
+  mount: String = "azure"
+
+  // What the role has as `resource`.
+  resource: String = "https://management.azure.com/"
+
+  // For a machine with more than one identity: which.
+  client_id: String = ""
+
+  fn at(self, mount: String) -> AzureMachine {
+    var s = self
+    s.mount = mount
+    s
+  }
+
+  fn for_resource(self, resource: String) -> AzureMachine {
+    var s = self
+    s.resource = resource
+    s
+  }
+
+  fn as_identity(self, client_id: String) -> AzureMachine {
+    var s = self
+    s.client_id = client_id
+    s
+  }
+
+  fn sign_in(self, door: Client) -> Auth! {
+    let mount = names.several("the mount", self.mount)
+    let headers = {"Metadata": "true"}
+    let which = self.client_id == "" ? "" : "&client_id={url.encode(self.client_id)}"
+    let base = "http://{MACHINE}/metadata"
+    let asked = "{base}/identity/oauth2/token?api-version=2018-02-01&resource={url.encode(self.resource)}{which}"
+    let token: AzureToken = json.decode(ask_machine("Azure", asked, headers)?) catch _ {
+      return Failed("vault: Azure: the machine's answer has no token in it")
+    }
+    let about: AzureInstance = json.decode(ask_machine("Azure", "{base}/instance?api-version=2021-02-01", headers)?) catch _ {
+      return Failed("vault: Azure: the machine doesn't say which one it is")
+    }
+    let c = about.compute
+    let body = AzureBody(
+      self.role,
+      token.access_token,
+      c.subscriptionId,
+      c.resourceGroupName,
+      c.vmScaleSetName == "" ? c.name : "",
+      c.vmScaleSetName
+    )
+    door.sign_in_at("auth/{mount}/login", body)
+  }
+}
+
+// ================================================================ Amazon
+
+type AwsKeys {
+  access_key: String
+  #[Sensitive]
+  secret_key: String
+  #[Sensitive]
+  session_token: String = ""
+}
+
+private type AwsBody {
+  role: String
+  iam_http_request_method: String
+  iam_request_url: String
+  #[Sensitive]
+  iam_request_body: String
+  #[Sensitive]
+  iam_request_headers: String
+}
+
+let ASK_WHO = "Action=GetCallerIdentity&Version=2011-06-15"
+
+/*
+  An account or a role of AWS. `keys` gives its keys at each sign-in: from the
+  environment (`aws_keys_from_env`), or from the package aws, which knows every place
+  where they can be.
+*/
+type AwsIam implements SignIn {
+  role: String
+  keys: fn() -> AwsKeys!
+  mount: String = "aws"
+
+  // "": AWS's first address, sts.amazonaws.com.
+  region: String = ""
+
+  // The name that Vault wants to see signed (iam_server_id_header_value), so that nobody
+  // takes this proof to another Vault.
+  server_id: String = ""
+
+  fn at(self, mount: String) -> AwsIam {
+    var s = self
+    s.mount = mount
+    s
+  }
+
+  fn in_region(self, region: String) -> AwsIam {
+    var s = self
+    s.region = region
+    s
+  }
+
+  fn for_server(self, server_id: String) -> AwsIam {
+    var s = self
+    s.server_id = server_id
+    s
+  }
+
+  fn sign_in(self, door: Client) -> Auth! {
+    let mount = names.several("the mount", self.mount)
+    let make = self.keys
+    let keys = make()
+    if keys.access_key == "" or keys.secret_key == "" {
+      return Unauthorized("vault: AWS: there are no keys to sign with")
+    }
+    if self.region != "" {
+      let _ = names.one("the region", self.region)?
+    }
+    let host = self.region == "" ? "sts.amazonaws.com" : "sts.{self.region}.amazonaws.com"
+    let region = self.region == "" ? "us-east-1" : self.region
+    let headers = signed_headers(keys, host, region, self.server_id, time.now())
+    let body = AwsBody(
+      self.role,
+      "POST",
+      base64.encode("https://{host}/".to_bytes()),
+      base64.encode(ASK_WHO.to_bytes()),
+      base64.encode(json.encode(headers).to_bytes())
+    )
+    let request = door.at(kinds.Post, "auth/{mount}/login")?.json(body).hide([keys.secret_key, keys.session_token])
+    door.signed_in(request.safe_to_repeat())
+  }
+}
+
+// From AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN.
+fn aws_keys_from_env() -> AwsKeys! {
+  let id = env.get("AWS_ACCESS_KEY_ID") ?? ""
+  let key = env.get("AWS_SECRET_ACCESS_KEY") ?? ""
+  if id == "" or key == "" {
+    return Unauthorized("vault: AWS: AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY aren't both there")
+  }
+  AwsKeys(id, key, env.get("AWS_SESSION_TOKEN") ?? "")
+}
+
+/*
+  The headers of that request, signed as AWS wants it (Signature Version 4): a text with
+  all of the request in it, and a key made of the day, the region and the service.
+*/
+fn signed_headers(keys: AwsKeys, host: String, region: String, server_id: String, now: time.Time) -> Map[String, String] {
+  let stamp = now.utc().format("YYYYMMDD[T]HHmmss[Z]")
+  let day = stamp.slice(0, 8)
+  var headers = {
+    "Content-Type": "application/x-www-form-urlencoded; charset=utf-8",
+    "Host": host,
+    "X-Amz-Date": stamp
+  }
+  if keys.session_token != "" {
+    headers["X-Amz-Security-Token"] = keys.session_token
+  }
+  if server_id != "" {
+    headers["X-Vault-AWS-IAM-Server-ID"] = server_id
+  }
+
+  // In the order of their small letters.
+  var lines: List[String] = []
+  var signed: List[String] = []
+  for name, value in headers {
+    lines.push("{name.lower()}:{value.trim()}\n")
+    signed.push(name.lower())
+  }
+  lines.sort()
+  signed.sort()
+  let list = signed.join(";")
+  let whole = "POST\n/\n\n{lines.join("")}\n{list}\n{crypto.sha256(ASK_WHO.to_bytes()).hex()}"
+
+  let scope = "{day}/{region}/sts/aws4_request"
+  let text = "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{crypto.sha256(whole.to_bytes()).hex()}"
+  var key = "AWS4{keys.secret_key}".to_bytes()
+  for part in [day, region, "sts", "aws4_request"] {
+    key = crypto.hmac_sha256(key, part.to_bytes())
+  }
+  let signature = crypto.hmac_sha256(key, text.to_bytes()).hex()
+  headers["Authorization"] = "AWS4-HMAC-SHA256 Credential={keys.access_key}/{scope}, SignedHeaders={list}, Signature={signature}"
+  headers
+}

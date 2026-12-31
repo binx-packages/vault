@@ -1,0 +1,71 @@
+/*
+  index: reading what was just written, also when another server of the cluster answers.
+
+  Vault Enterprise says with each change how far its log is (X-Vault-Index). Sent back
+  with the next call, a server that is behind says 412 instead of an old answer. Other
+  Vaults never send one, and then nothing is sent back.
+*/
+
+import base64
+import shared
+
+let HEADER = "x-vault-index"
+
+let LONGEST = 1_024
+
+type Index {
+  private table: shared.Table[String, String]
+
+  // Remembers what an answer said.
+  fn record(self, state: String) {
+    if position(state).len() == 0 {
+      return
+    }
+    let _ = self.table.update("state", fn(old) => newest(old ?? "", state))
+  }
+
+  // What the next call says it has to know.
+  fn state(self) -> String {
+    self.table.get("state") ?? ""
+  }
+}
+
+fn start() -> Index {
+  Index(shared.table())
+}
+
+/*
+  Where a state is: the cluster, its own log and the replicated one. The text is base64 of
+  "v1:cluster:15:9:signature". Empty for anything else, which isn't worth sending.
+*/
+private fn position(state: String) -> List[String] {
+  if state.len() > LONGEST {
+    return []
+  }
+  let text = match base64.decode(state) {
+    some(b) -> b.to_string() ?? ""
+    none -> ""
+  }
+  let parts = text.split(":")
+  let fine = parts.len() == 5 and parts[0] == "v1" and parts[1] != ""
+  let numbers = fine and (parts[2].to_int() ?? -1) >= 0 and (parts[3].to_int() ?? -1) >= 0
+  numbers ? parts : []
+}
+
+/*
+  Which of two states to keep: the one that is further in both logs. When each is further
+  in one of them, or the cluster is another one, the one that came last.
+*/
+private fn newest(old: String, state: String) -> String {
+  let known = position(old)
+  let new = position(state)
+  if known.len() == 0 or known[1] != new[1] {
+    return state
+  }
+  let known_more = number(known[2]) >= number(new[2]) and number(known[3]) >= number(new[3])
+  known_more ? old : state
+}
+
+private fn number(text: String) -> Int {
+  text.to_int() ?? 0
+}

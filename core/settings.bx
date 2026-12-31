@@ -1,0 +1,119 @@
+/*
+  settings: everything that can be set. Each limit is there for a reason, which the README
+  says, and each can be changed.
+*/
+
+import core.kinds.{WhenBehind}
+import limit
+
+// A second factor that Vault wants, at a sign-in.
+type Factor {
+  id: String
+
+  // "totp", "duo", "okta", "pingid".
+  type: String = ""
+  name: String = ""
+
+  // Whether it needs a code. Without one, somebody presses a button on their phone, and
+  // the answer to this is "".
+  uses_passcode: Bool = false
+}
+
+/*
+  The settings of a client. Everything can be left out:
+
+    vault.client("https://vault.example.qc.ca:8200", sign_in, vault.Settings(tries: 5))
+*/
+type Settings {
+  // The namespace to work in, "admin/quebec". "": the first one.
+  namespace: String = ""
+
+  // ---------------------------------------------------------------- where the token may go
+
+  // http:// to another computer, where everybody on the way reads the token.
+  plain_http: Bool = false
+
+  // How many redirects are followed, and to which other servers:
+  // "https://vault-2.example.qc.ca:8200". A server that stands by sends its clients to
+  // the active one in this way. Without a list, only the same server.
+  redirects: Int = 1
+  redirect_to: List[String] = []
+
+  // ---------------------------------------------------------------- calls
+
+  // The most for one try of a call, and for connecting.
+  timeout_ms: Int = 60_000
+  connect_timeout_ms: Int = 10_000
+
+  // How many tries in all, the pause after the first (then twice as long each time), the
+  // longest pause, and the most for all of them together (0: no limit).
+  tries: Int = 3
+  first_pause_ms: Int = 500
+  longest_pause_ms: Int = 5_000
+  all_tries_ms: Int = 120_000
+
+  // The longest wait to accept when Vault says when to come back.
+  patience_ms: Int = 30_000
+
+  // The largest answer. Vault itself takes at most 32 MB.
+  max_answer: Int = 33_554_432
+
+  // At most this many calls: limit.per_second(100). `none`: as many as you make.
+  rate: limit.Limiter? = none
+
+  // Headers for every call, and the code of a second factor for every call, for paths
+  // that want one: "method:code".
+  headers: Map[String, String] = {}
+  #[Sensitive]
+  mfa: String = ""
+
+  // Gives the code of a second factor, when Vault asks for one while signing in.
+  second_factor: (fn(Factor) -> String!)? = none
+
+  // What Vault's audit log sees as the program's name, "montreal-shop/1.4".
+  agent: String = ""
+
+  // ---------------------------------------------------------------- several servers
+
+  // After a change, other servers of the cluster are asked for an answer that knows it
+  // (Vault Enterprise; the others don't mind).
+  read_your_writes: Bool = true
+  when_behind: WhenBehind = kinds.AskAgain
+
+  // ---------------------------------------------------------------- tokens and leases
+
+  // How long a token or a lease should live from each renewal, in seconds. 0: as Vault
+  // decides.
+  renew_seconds: Int = 0
+
+  // The most for getting a token in all, with every request it takes.
+  token_limit_ms: Int = 60_000
+
+  // After a sign-in or a renewal that didn't work, the pause until the next try, and the
+  // longest one. Until then, everybody gets the same failure.
+  rest_ms: Int = 1_000
+  longest_rest_ms: Int = 30_000
+
+  // Vault says 403 for a token that has ended and for a path that isn't allowed. When it
+  // doesn't say which, the token is looked up, at most this often.
+  doubt_ms: Int = 10_000
+
+  // `close()` revokes the token that the client signed in for, and every lease with it.
+  revoke_on_close: Bool = true
+
+  // The largest file with a token, a password or a certificate.
+  max_file: Int = 1_048_576
+
+  // ---------------------------------------------------------------- certificates
+
+  // Who signed the server's certificate: a file, a folder of files, or the text itself.
+  // "": those that the system trusts.
+  ca_file: String = ""
+  ca_folder: String = ""
+  ca_pem: String = ""
+
+  // This program's own certificate and its key (files), for a server that asks for one,
+  // and for signing in with it.
+  certificate: String = ""
+  certificate_key: String = ""
+}

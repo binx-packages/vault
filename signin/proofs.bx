@@ -1,0 +1,65 @@
+/*
+  proofs: signing in with something that another system wrote about this program: a
+  signed token (a JWT), a certificate.
+*/
+
+import calls.answer.{Auth}
+import calls.client.{Client}
+import core.names
+import signin.secret.{From}
+import signin.source.{SignIn}
+
+// Where Kubernetes puts a pod's token, a new one now and then.
+let POD_TOKEN = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+
+private type JwtBody {
+  role: String
+  #[Sensitive]
+  jwt: String
+}
+
+private type CertBody {
+  name: String
+}
+
+// Kubernetes, JWT, and Google's: a role, and a signed token.
+type SignedToken implements SignIn {
+  role: String
+  jwt: From
+  mount: String
+
+  fn at(self, mount: String) -> SignedToken {
+    var s = self
+    s.mount = mount
+    s
+  }
+
+  fn sign_in(self, door: Client) -> Auth! {
+    let mount = names.several("the mount", self.mount)
+    let text = secret.read(self.jwt, "the signed token", door.settings.max_file)
+    door.sign_in_at("auth/{mount}/login", JwtBody(self.role, text))
+  }
+}
+
+/*
+  With this program's own certificate: the settings' `certificate` and
+  `certificate_key`. `role`: which certificate role, "" for any that fits.
+*/
+type OwnCertificate implements SignIn {
+  role: String = ""
+  mount: String = "cert"
+
+  fn at(self, mount: String) -> OwnCertificate {
+    var s = self
+    s.mount = mount
+    s
+  }
+
+  fn sign_in(self, door: Client) -> Auth! {
+    if door.settings.certificate == "" {
+      return Invalid("vault: signing in with a certificate needs one: Settings(certificate: ..., certificate_key: ...)")
+    }
+    let mount = names.several("the mount", self.mount)
+    door.sign_in_at("auth/{mount}/login", CertBody(self.role))
+  }
+}

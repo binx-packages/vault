@@ -1,0 +1,149 @@
+/*
+  surroundings: the variables that Vault's own tools read, VAULT_ADDR and the others.
+  OpenBao's have BAO_ in place of VAULT_, and come first when both are there.
+
+  What a variable asks and this client can't do, or won't, is a failure that says so: a
+  program that believes its answers are wrapped, or its proxy is used, has to know.
+*/
+
+import core.settings.{Settings}
+import env
+import json
+import limit
+
+let USUAL_ADDRESS = "https://127.0.0.1:8200"
+
+// "" when it isn't there.
+fn value(name: String) -> String {
+  let own = (env.get("BAO_{name}") ?? "").trim()
+  own != "" ? own : (env.get("VAULT_{name}") ?? "").trim()
+}
+
+// An agent on this computer comes before the server.
+fn address() -> String {
+  for name in ["AGENT_ADDR", "ADDR"] {
+    if value(name) != "" {
+      return value(name)
+    }
+  }
+  USUAL_ADDRESS
+}
+
+fn has_agent() -> Bool {
+  value("AGENT_ADDR") != ""
+}
+
+// The settings, with what the variables say in place of what was given.
+fn complete(given: Settings) -> Settings! {
+  refuse_unsafe()
+  refuse_unknown()
+
+  var s = given
+  s.namespace = or_else(value("NAMESPACE"), s.namespace)
+  s.ca_file = or_else(value("CACERT"), s.ca_file)
+  s.ca_folder = or_else(value("CAPATH"), s.ca_folder)
+  s.ca_pem = or_else(value("CACERT_BYTES"), s.ca_pem)
+  s.certificate = or_else(value("CLIENT_CERT"), s.certificate)
+  s.certificate_key = or_else(value("CLIENT_KEY"), s.certificate_key)
+
+  let time = value("CLIENT_TIMEOUT")
+  if time != "" {
+    s.timeout_ms = milliseconds(time)?
+  }
+  let again = value("MAX_RETRIES")
+  if again != "" {
+    s.tries = number("MAX_RETRIES", again)? + 1
+  }
+  s.mfa = or_else(value("MFA"), s.mfa)
+  if s.mfa.contains(",") {
+    return Invalid("vault: VAULT_MFA has more than one code, and only one can be sent")
+  }
+  if is_yes("DISABLE_REDIRECTS")? {
+    s.redirects = 0
+  }
+  if value("HEADERS") != "" {
+    let more: Map[String, String] = json.decode(value("HEADERS")) catch _ {
+      return Invalid("vault: VAULT_HEADERS has to be JSON with a text for each name")
+    }
+    for name, text in more {
+      s.headers[name] = text
+    }
+  }
+  if value("RATE_LIMIT") != "" {
+    s.rate = rate_of(value("RATE_LIMIT"))?
+  }
+  s
+}
+
+private fn refuse_unsafe() -> ! {
+  if is_yes("SKIP_VERIFY")? {
+    return Invalid("vault: VAULT_SKIP_VERIFY would give the token to anybody who says they're Vault. Say who signed its certificate: VAULT_CACERT")
+  }
+  if is_yes("SRV_LOOKUP")? {
+    return Invalid("vault: VAULT_SRV_LOOKUP would let whoever answers for the network's names choose the server that gets the token. Give its address: VAULT_ADDR")
+  }
+}
+
+private fn refuse_unknown() -> ! {
+  if value("TLS_SERVER_NAME") != "" {
+    return Invalid("vault: VAULT_TLS_SERVER_NAME isn't possible here: the address needs the name that the certificate has")
+  }
+  if value("WRAP_TTL") != "" {
+    return Invalid("vault: VAULT_WRAP_TTL isn't followed: the program says which answers are wrapped, with request.wrapped(seconds)")
+  }
+  for name in ["PROXY_ADDR", "HTTP_PROXY"] {
+    if value(name) != "" {
+      return Invalid("vault: VAULT_{name} isn't followed: put the proxy in HTTPS_PROXY")
+    }
+  }
+}
+
+private fn or_else(first: String, second: String) -> String {
+  first == "" ? second : first
+}
+
+private fn number(name: String, text: String) -> Int! {
+  let n = text.to_int() ?? -1
+  if n < 0 or n > 1_000_000 {
+    return Invalid("vault: VAULT_{name} has to be a number, not {text}")
+  }
+  n
+}
+
+// "60", "60s", "2m", "500ms".
+fn milliseconds(text: String) -> Int! {
+  let units = {"ms": 1, "s": 1_000, "m": 60_000, "h": 3_600_000}
+  for unit, ms in units {
+    let digits = text.slice(0, text.len() - (text.ends_with(unit) ? unit.len() : 0))
+    if digits.len() < text.len() and is_number(digits) {
+      return number("CLIENT_TIMEOUT", digits)? * ms
+    }
+  }
+  number("CLIENT_TIMEOUT", text)? * 1_000
+}
+
+private fn is_number(text: String) -> Bool {
+  (text.to_int() ?? -1) >= 0
+}
+
+private fn is_yes(name: String) -> Bool! {
+  match value(name).lower() {
+    "", "0", "f", "false" -> false
+    "1", "t", "true" -> true
+    _ -> Invalid("vault: VAULT_{name} has to be true or false")
+  }
+}
+
+// "100" calls a second, or "100:200" with 200 at once after a rest.
+private fn rate_of(text: String) -> limit.Limiter! {
+  let parts = text.split(":")
+  let rate = (parts.first() ?? "").to_float() ?? 0.0
+  if not (rate >= 1.0) or rate > 1_000_000.0 or parts.len() > 2 {
+    return Invalid("vault: VAULT_RATE_LIMIT has to be calls a second, 100, or with how many at once, 100:200")
+  }
+  let l = limit.per_second(rate.floor().to_int() ?? 1)
+  if parts.len() == 2 {
+    return l.burst(number("RATE_LIMIT", parts[1])?)
+  }
+  l
+}

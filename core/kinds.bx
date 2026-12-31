@@ -1,0 +1,205 @@
+/*
+  kinds: the names that Vault knows, so that the editor completes them.
+*/
+
+enum Method {
+  Get = "GET"
+  Post = "POST"
+  Put = "PUT"
+  Patch = "PATCH"
+  Delete = "DELETE"
+
+  // Whether doing it twice does what doing it once does.
+  fn is_repeatable(self) -> Bool {
+    match self {
+      Get, Put, Delete -> true
+      _ -> false
+    }
+  }
+}
+
+// What to do when the server that answers hasn't heard of your last change yet.
+enum WhenBehind {
+  // Ask it again in a moment.
+  AskAgain = "retry"
+
+  // Tell it to pass the request on to the active server. The server has to allow that
+  // (allow_forwarding_via_header).
+  AskActive = "forward"
+}
+
+// The secrets engines that come with Vault.
+enum Engine {
+  KvEngine = "kv"
+  DatabaseEngine = "database"
+  TransitEngine = "transit"
+  PkiEngine = "pki"
+  SshEngine = "ssh"
+  TotpEngine = "totp"
+  AwsEngine = "aws"
+  AzureEngine = "azure"
+  GcpEngine = "gcp"
+  GcpKmsEngine = "gcpkms"
+  KubernetesEngine = "kubernetes"
+  ConsulEngine = "consul"
+  NomadEngine = "nomad"
+  RabbitMqEngine = "rabbitmq"
+  LdapEngine = "ldap"
+  TerraformEngine = "terraform"
+  KmipEngine = "kmip"
+  TransformEngine = "transform"
+  KeyManagementEngine = "keymgmt"
+  MongoAtlasEngine = "mongodbatlas"
+}
+
+// The ways to sign in that come with Vault.
+enum AuthMethod {
+  AppRoleAuth = "approle"
+  KubernetesAuth = "kubernetes"
+  JwtAuth = "jwt"
+  OidcAuth = "oidc"
+  UserpassAuth = "userpass"
+  LdapAuth = "ldap"
+  CertAuth = "cert"
+  AwsAuth = "aws"
+  GcpAuth = "gcp"
+  AzureAuth = "azure"
+  GithubAuth = "github"
+  OktaAuth = "okta"
+  RadiusAuth = "radius"
+  KerberosAuth = "kerberos"
+  OciAuth = "oci"
+  AlicloudAuth = "alicloud"
+  CloudFoundryAuth = "cf"
+}
+
+// Where the audit log goes.
+enum AuditKind {
+  FileAudit = "file"
+  SyslogAudit = "syslog"
+  SocketAudit = "socket"
+}
+
+// The kinds of policies. The last two are of Vault Enterprise.
+enum PolicyKind {
+  Acl = "acl"
+  Rgp = "rgp"
+  Egp = "egp"
+}
+
+// What a token may do with a path.
+enum Capability {
+  CanCreate = "create"
+  CanRead = "read"
+  CanUpdate = "update"
+  CanPatch = "patch"
+  CanDelete = "delete"
+  CanList = "list"
+  CanRecover = "recover"
+  CanSubscribe = "subscribe"
+  Sudo = "sudo"
+  Deny = "deny"
+  Root = "root"
+}
+
+// ================================================================ transit
+
+// The kinds of keys that transit makes. Some need Vault Enterprise.
+enum KeyType {
+  Aes256Gcm = "aes256-gcm96"
+  Aes128Gcm = "aes128-gcm96"
+  ChaCha20 = "chacha20-poly1305"
+  XChaCha20 = "xchacha20-poly1305"
+  Ed25519 = "ed25519"
+  EcdsaP256 = "ecdsa-p256"
+  EcdsaP384 = "ecdsa-p384"
+  EcdsaP521 = "ecdsa-p521"
+  Rsa2048 = "rsa-2048"
+  Rsa3072 = "rsa-3072"
+  Rsa4096 = "rsa-4096"
+  Hmac = "hmac"
+  Aes128Cmac = "aes128-cmac"
+  Aes192Cmac = "aes192-cmac"
+  Aes256Cmac = "aes256-cmac"
+  MlDsa = "ml-dsa"
+  SlhDsa = "slh-dsa"
+  Hybrid = "hybrid"
+  ManagedKey = "managed_key"
+}
+
+enum HashName {
+  Sha256 = "sha2-256"
+  Sha224 = "sha2-224"
+  Sha384 = "sha2-384"
+  Sha512 = "sha2-512"
+  Sha3With224 = "sha3-224"
+  Sha3With256 = "sha3-256"
+  Sha3With384 = "sha3-384"
+  Sha3With512 = "sha3-512"
+  Sha1 = "sha1"
+  NoHash = "none"
+}
+
+// How an RSA key signs.
+enum RsaSignature {
+  Pss = "pss"
+  Pkcs1 = "pkcs1v15"
+}
+
+// How an ECDSA signature is written.
+enum Marshaling {
+  Asn1 = "asn1"
+  Jws = "jws"
+}
+
+// Which part of a transit key to export.
+enum Exported {
+  EncryptionKey = "encryption-key"
+  SigningKey = "signing-key"
+  HmacKey = "hmac-key"
+  PublicKey = "public-key"
+  CertificateChain = "certificate-chain"
+}
+
+// ================================================================ certificates
+
+enum PkiKeyType {
+  RsaKey = "rsa"
+  EcKey = "ec"
+  Ed25519Key = "ed25519"
+  AnyKey = "any"
+}
+
+// Whether Vault shows the private key that it makes, once, or keeps it.
+enum KeyPlace {
+  Internal = "internal"
+  Shown = "exported"
+  Existing = "existing"
+  Kms = "kms"
+}
+
+enum SshCertificate {
+  UserCertificate = "user"
+  HostCertificate = "host"
+}
+
+enum TotpAlgorithm {
+  TotpSha1 = "SHA1"
+  TotpSha256 = "SHA256"
+  TotpSha512 = "SHA512"
+}
+
+// ================================================================ health
+
+// What a server of Vault is doing.
+enum State {
+  Active = "active"
+  Standby = "standby"
+  PerformanceStandby = "performance standby"
+  DisasterSecondary = "disaster recovery secondary"
+  CutOff = "standby without the active server"
+  Sealed = "sealed"
+  Uninitialized = "not initialized"
+  Removed = "removed from the cluster"
+  Unknown = "unknown"
+}
