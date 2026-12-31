@@ -1,0 +1,116 @@
+/*
+  more_attacks_test: redirects written in odd ways, names made at random from the pieces
+  that lead elsewhere, line breaks in tokens, and servers that say nothing or half.
+*/
+
+import crypto
+import http
+import net
+import tests.pretend.{answers, clean, failure, kind_of, path_of, quick, TOKEN}
+import time
+import url
+import vault
+
+// Whatever a redirect says, the token stays with its server.
+fn test_redirects_written_in_odd_ways() -> ! {
+  let odd = [
+    "//evil.example/v1/secret/data/a", "https://vault.example.qc.ca:8200@evil.example/v1/x", "https://vault.example.qc.ca:8200.evil.example/v1/x",
+    "https:\\\\evil.example/v1/x", "/\\evil.example/v1/x", "https://vault.example.qc.ca/v1/x", "https://VAULT.example.qc.ca:8201/v1/x", "https://vault.example.qc.ca:8200#@evil.example/",
+    "http://vault.example.qc.ca:8200/v1/x", "https://evil.example\\@vault.example.qc.ca:8200/v1/x", "https://vault.example.qc.ca.:8200/v1/x", "gopher://vault.example.qc.ca:8200/", "https://[::1]:8200/v1/x", "https://vault.example.qc.ca:08200000/v1/x", "https://vault.example.qc.ca%2eevil.example:8200/v1/x", " https://evil.example/", "https://vault\u{ff0e}example.qc.ca:8200/v1/x",
+  ]
+  for t in odd {
+    let c = answers(fn(s) => s.url.starts_with("https://vault.example.qc.ca:8200/v1/first") ? http.text("").status(307).with_header("location", t) : http.text('{"data":{}}'))
+    let _ = failure(c.run("first"))
+    for s in http.sent() {
+      let place = s.url
+      if url.parse(place)?.host != "vault.example.qc.ca" or not place.starts_with("https://vault.example.qc.ca:8200") {
+        panic("{t} took the token to {place}")
+      }
+    }
+  }
+}
+
+// A name leads to its own secret, or nowhere.
+fn test_random_names_stay_where_they_are() -> ! {
+  let letters = ["a", "/", ".", "..", "%2F", "%2e", "\\", "?", "#", " ", "é", ";", "&", "+", "\u{2215}", "%", "~", ":", "@", "sys", "seal"]
+  let c = answers(fn(_s) => http.text('{"data":{"data":{},"metadata":{}}}'))
+  var went = 0
+  for _ in 0..1_500 {
+    var name = ""
+    for _ in 0..pick(1, 6) {
+      name += letters[pick(0, letters.len() - 1)]
+    }
+    let before = http.sent().len()
+    let _ = failure(c.kv("secret").get(name))
+    let all = http.sent()
+    if all.len() == before {
+      continue
+    }
+    went += 1
+    let path = path_of(all[all.len() - 1])
+    assert(path.starts_with("secret/data/"), "{name} -> {path}")
+    assert(not path.contains("?") and not path.contains("#"), "{name} -> {path}")
+    let there = url.decode(path)
+    for part in there.split("/") {
+      assert(part != "." and part != ".." and part != "", "{name} -> {path}")
+    }
+    assert_eq(there, "secret/data/{name.ends_with("/") ? name.slice(0, name.len() - 1) : name}")
+    if all.len() > 200 {
+      let _ = answers(fn(_s) => http.text('{"data":{"data":{},"metadata":{}}}'))
+    }
+  }
+  assert(went > 100)
+}
+
+fn pick(low: Int, high: Int) -> Int {
+  let b = crypto.random_bytes(2)
+  low + (b.byte(0) * 256 + b.byte(1)) % (high - low + 1)
+}
+
+fn test_lines_in_tokens_and_namespaces() -> ! {
+  let c = answers(fn(_s) => http.text('{"data":{}}'))
+  for bad in ["hvs.a\r\nX-Vault-Namespace: root", "hvs.a\nb", "hvs.\0a"] {
+    for e in [failure(used(c.with_token(bad))), failure(used(c.in_namespace(bad)))] {
+      assert(e.message != "it worked", "it went")
+    }
+    assert(not failure(used(c.with_token(bad))).message.contains("hvs."), "shown")
+  }
+}
+
+fn used(c: vault.Client!) -> vault.Answer! {
+  c?.run("x")
+}
+
+// A server that takes the request and says nothing, or closes in the middle.
+fn silent(l: net.Listener, half: Bool) {
+  while true {
+    match l.accept() {
+      some(c) -> {
+        let _ = c.read()
+        if half {
+          let _ = c.write("HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n\{\"data\"")
+          c.close()
+        } else {
+          time.sleep(3_000)
+        }
+      }
+      none -> return
+    }
+  }
+}
+
+fn test_silence_and_halves() -> ! {
+  let _ = clean()
+  for half in [true, false] {
+    let l = net.listen_on("127.0.0.1", 0)?
+    spawn silent(l, half)
+    var s = quick()
+    s.timeout_ms = 300
+    s.tries = 2
+    let t = time.now_ms()
+    let c = vault.client("http://127.0.0.1:{l.port}", vault.token(TOKEN), s)
+    let e = failure(c.run("x"))
+    assert(kind_of(e) == "Unavailable" and time.now_ms() - t < 1_500, "{kind_of(e)} {e.message} {time.now_ms() - t}")
+    assert(not e.message.contains(TOKEN), e.message)
+  }
+}
