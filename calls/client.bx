@@ -18,6 +18,7 @@ import json
 import keeping.keeper.{Keeper}
 import keeping.token.{TokenLife}
 import os
+import limit
 import retry
 import secrets.amazon.{Amazon}
 import secrets.cubbyhole.{Cubbyhole}
@@ -65,6 +66,9 @@ type Client {
 
   // When a token was last looked up because of a 403.
   private doubted: shared.Number
+
+  // Waits until one more call is allowed.
+  private turn: fn() -> !
   private own_policy: retry.Policy? = none
   private tracer: Tracer? = none
 
@@ -459,10 +463,8 @@ type Client {
 
   // Waits until the settings' `rate` allows one more.
   fn wait_turn(self) -> ! {
-    match self.settings.rate {
-      some(r) -> r.wait("vault")?
-      none -> {}
-    }
+    let turn = self.turn
+    turn()
   }
 
   // Tells the tracer that a call begins. "" when nobody listens.
@@ -514,6 +516,18 @@ private fn checked_namespace(namespace: String) -> String! {
 
 // ================================================================ making one
 
+// A limiter is held by a function: many clients share it, and nothing else sees it.
+private fn turns(c: Settings) -> (fn() -> !)! {
+  if c.rate < 0 or c.burst < 0 {
+    return Invalid("vault: Settings(rate:) can't be less than 0")
+  }
+  if c.rate == 0 {
+    return fn() -> ! {}
+  }
+  let l = limit.per_second(c.rate).burst(c.burst == 0 ? c.rate : c.burst)
+  fn() -> ! { l.wait("vault")? }
+}
+
 fn make(place: Place, how: SignIn, given: Settings) -> Client! {
   var settings = given
   if settings.namespace != "" {
@@ -529,7 +543,7 @@ fn make(place: Place, how: SignIn, given: Settings) -> Client! {
     return Invalid("vault: a certificate and its key go together")
   }
 
-  var c = Client(place, settings, NoToken, index.start(), authorities(settings)?, shared.number(0))
+  var c = Client(place, settings, NoToken, index.start(), authorities(settings)?, shared.number(0), turns(settings)?)
   match how.ready() {
     Nobody -> {}
     Already(h) -> c = c.with_token(h.text)?

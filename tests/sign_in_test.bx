@@ -464,12 +464,10 @@ fn test_the_other_variables() -> ! {
   assert_eq(complete("DISABLE_REDIRECTS", "true")?.redirects, 0)
   assert_eq(complete("DISABLE_REDIRECTS", "false")?.redirects, 1)
   assert_eq(complete("HEADERS", '{"X-Shop":"7"}')?.headers["X-Shop"] ?? "", "7")
-  for text in ["100", "100:200", "2.5"] {
-    match complete("RATE_LIMIT", text)?.rate {
-      some(_) -> {}
-      none -> assert(false, "no limit")
-    }
-  }
+  assert_eq(complete("RATE_LIMIT", "2.5")?.rate, 2)
+  let both = complete("RATE_LIMIT", "100:200")
+  assert_eq(both.rate, 100)
+  assert_eq(both.burst, 200)
 }
 
 // What isn't followed is said, and nothing is quietly left out.

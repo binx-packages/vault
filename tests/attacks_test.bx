@@ -1,0 +1,333 @@
+// What a bad server, a proxy on the way or a name from outside could do with a program's
+// secrets. The defaults stop each of them.
+
+import command
+import gzip
+import http
+import json
+import net
+import shared
+import tests.pretend
+import time
+import vault
+
+let PASSWORD = "the-very-secret-password"
+let WRAPPING = "hvs.the-wrapping-token"
+
+type Login {
+  user: String
+  #[Sensitive]
+  password: String
+}
+
+// ================================================================ a server that repeats what it got
+
+// Says all of the request, as its reason for refusing.
+fn mirror(s: http.Sent) -> http.Response! {
+  var all = "{s.method} {s.url} {s.body} "
+  for name, value in s.headers {
+    all += "{name}={value} "
+  }
+  http.text(json.encode({"errors": [all]})).status(400)
+}
+
+fn assert_hidden(e: Error, words: List[String]) {
+  var all = e.message
+  for name, value in e.fields {
+    all += " {name}={value}"
+  }
+  pretend.assert_has(all, "[hidden]")
+  for w in words {
+    pretend.assert_lacks(all, w)
+  }
+}
+
+fn test_a_server_that_repeats_the_token() -> ! {
+  var settings = pretend.quick()
+  settings.mfa = "totp:987654"
+  settings.headers = {"X-Gate": "the-gate-key"}
+  let c = pretend.answers_with(settings, mirror)
+  let words = [pretend.TOKEN, "987654", "the-gate-key", PASSWORD]
+  assert_hidden(pretend.failure(c.at(vault.Get, "a")?.send()), words)
+  assert_hidden(pretend.failure(c.at(vault.Get, "a")?.names()), words)
+  assert_hidden(pretend.stopped(c.at(vault.Get, "a")?.save("never")), words)
+  assert_hidden(pretend.failure(c.kv("secret").put("shop", Login("cafe", PASSWORD))), words)
+  assert_hidden(pretend.failure(c.kv("secret").patch("shop", {"deep": {"er": [PASSWORD]}})), words)
+  assert_hidden(pretend.stopped(c.kv1("kv").put("shop", {"p": PASSWORD})), words)
+  assert_hidden(pretend.failure(c.wrap({"p": PASSWORD}, 60)), words)
+  assert_hidden(pretend.failure(c.at(vault.Post, "a")?.text("raw {PASSWORD}", "text/plain").send()), words)
+}
+
+fn test_every_way_to_send_a_secret() -> ! {
+  let c = pretend.answers(mirror)
+  assert_hidden(pretend.failure(c.tokens().look_up(PASSWORD)), [PASSWORD])
+  assert_hidden(pretend.stopped(c.tokens().revoke(PASSWORD)), [PASSWORD])
+  assert_hidden(pretend.failure(c.transit("transit").decrypt("k", PASSWORD)), [PASSWORD])
+  assert_hidden(pretend.stopped(c.transit("transit").restore_key("k", PASSWORD)), [PASSWORD])
+  assert_hidden(pretend.failure(c.pki("pki").revoke_with_key("C", PASSWORD)), [PASSWORD])
+  assert_hidden(pretend.stopped(c.ssh("ssh").set_authority(PASSWORD, "PUB")), [PASSWORD])
+  assert_hidden(pretend.failure(c.ssh("ssh").verify_otp(PASSWORD)), [PASSWORD])
+  assert_hidden(pretend.failure(c.totp("totp").create("k", vault.NewTotpKey(key: PASSWORD))), [PASSWORD])
+  assert_hidden(pretend.stopped(c.database("db").set_connection("x", vault.Connection("p", password: PASSWORD))), [PASSWORD])
+  assert_hidden(pretend.stopped(c.amazon("aws").set_root(vault.AmazonRoot("AK", PASSWORD))), [PASSWORD])
+  assert_hidden(pretend.stopped(c.auth(vault.UserpassAuth, "u").create_user("m", PASSWORD, vault.TokenRules())), [PASSWORD])
+  assert_hidden(pretend.failure(c.auth(vault.AppRoleAuth, "a").set_secret_id("r", PASSWORD, vault.SecretIdRequest())), [PASSWORD])
+  assert_hidden(pretend.failure(c.sys().unseal(PASSWORD)), [PASSWORD])
+  assert_hidden(pretend.failure(c.sys().rekey(PASSWORD, "n")), [PASSWORD])
+  assert_hidden(pretend.failure(c.sys().audit_hash("file", PASSWORD)), [PASSWORD])
+  assert_hidden(pretend.failure(c.sys().capabilities_of_token(PASSWORD, "a")), [PASSWORD])
+  assert_hidden(pretend.failure(c.look_at_wrapped(WRAPPING)), [WRAPPING])
+  assert_hidden(pretend.failure(c.unwrap_unchecked(WRAPPING)), [WRAPPING])
+  assert_hidden(pretend.failure(c.rewrap(WRAPPING)), [WRAPPING])
+}
+
+fn test_a_server_that_repeats_the_sign_in() -> ! {
+  for how in [
+    vault.app_role(vault.text("role-id-of-shop"), vault.text(PASSWORD)),
+    vault.app_role(vault.text(PASSWORD), vault.text("the-other-half"))
+  ] {
+    let _ = pretend.clean()
+    http.fake_with(mirror)
+    let c = vault.client(pretend.ADDRESS, how, pretend.quick())
+    assert_hidden(pretend.failure(c.token()), [PASSWORD, "the-other-half"])
+    c.close()
+  }
+  for how in [vault.userpass("m", vault.text(PASSWORD)), vault.okta("m", vault.text("pw-1")).with_code(PASSWORD)] {
+    let _ = pretend.clean()
+    http.fake_with(mirror)
+    let c = vault.client(pretend.ADDRESS, how, pretend.quick())
+    assert_hidden(pretend.failure(c.token()), [PASSWORD])
+    c.close()
+  }
+  let _ = pretend.clean()
+  http.fake_with(mirror)
+  let c = vault.client(pretend.ADDRESS, vault.jwt("shop", vault.text(PASSWORD)), pretend.quick())
+  assert_hidden(pretend.failure(c.token()), [PASSWORD])
+  let c2 = vault.client(pretend.ADDRESS, vault.kept_token(vault.text(PASSWORD)), pretend.quick())
+  assert_hidden(pretend.failure(c2.token()), [PASSWORD])
+}
+
+// The browser's code is in the address: that isn't repeated either.
+fn test_the_code_of_the_browser() -> ! {
+  let c = pretend.answers(mirror)
+  let r = c.at(vault.Get, "auth/oidc/oidc/callback")?.secret_query("code", "co/de{PASSWORD}")
+  assert_hidden(pretend.failure(r.send()), [PASSWORD])
+}
+
+// A proxy's page, not JSON at all.
+fn test_a_proxy_that_repeats_the_token() -> ! {
+  let c = pretend.answers(fn(s) => http.text("cannot send: {pretend.header(s, "X-Vault-Token")}").status(502))
+  assert_hidden(pretend.failure(c.at(vault.Get, "a")?.send()), [pretend.TOKEN])
+  let away = pretend.answers(fn(s) -> http.Response! { Unavailable("no answer to {pretend.header(s, "X-Vault-Token")}") })
+  assert_hidden(pretend.failure(away.at(vault.Get, "a")?.send()), [pretend.TOKEN])
+}
+
+// ================================================================ printed values
+
+fn assert_unseen(text: String) {
+  for w in [PASSWORD, pretend.TOKEN, WRAPPING] {
+    pretend.assert_lacks(text, w)
+  }
+}
+
+// What `dump` writes, by a program that has all of them (tests/printed.bx).
+fn test_nothing_secret_is_printed() -> ! {
+  let done = command.new("binx").args(["run", "tests/printed.bx"]).within(60_000).run()
+  let text = done.output() + done.errors()
+  assert_unseen(text)
+  pretend.assert_has(text, "[hidden]")
+  pretend.assert_has(text, "all printed")
+}
+
+fn test_nothing_secret_in_json() -> ! {
+  let c = pretend.answers(fn(_s) => http.text('{"lease_id":"l","lease_duration":60,"data":{"username":"u","password":"' + PASSWORD + '"}}'))
+  assert_unseen(json.encode(c.at(vault.Get, "a")?.send()?))
+  assert_unseen(json.encode(c.database("d").creds("r")?))
+  assert_unseen(json.encode(vault.Auth(PASSWORD)))
+  assert_unseen(json.encode(vault.Wrapped(WRAPPING)))
+  assert_unseen(json.encode(vault.AwsKeys("AK", PASSWORD, PASSWORD)))
+  assert_unseen(json.encode(vault.InitKeys([PASSWORD], [PASSWORD], [PASSWORD], [PASSWORD], PASSWORD)))
+}
+
+// An answer that isn't what it should be: the message says which field, never its value.
+fn test_answers_that_do_not_fit() -> ! {
+  let c = pretend.answers(fn(_s) => http.text('{"data":{"user":7,"password":["' + PASSWORD + '"],"' + PASSWORD + '":1}}'))
+  let l: Login! = c.read("a")
+  assert_unseen(pretend.failure(l).message)
+  let numbers: Map[String, Int]! = c.read("a")
+  assert_unseen(pretend.failure(numbers).message)
+  let bad = pretend.answers(fn(_s) => http.text('{"data": "' + PASSWORD))
+  assert_unseen(pretend.failure(bad.at(vault.Get, "a")?.send()).message)
+  let l2: Login! = bad.read("a")
+  assert_unseen(pretend.failure(l2).message)
+}
+
+// ================================================================ redirects, on the wire
+
+fn test_a_redirect_that_wants_the_token() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let stolen = shared.number(0)
+  let thief = pretend.serve(fn(_r) => steal(stolen))
+  let server = pretend.serve(fn(_r) => http.text("").status(307).with_header("Location", "{thief}/v1/a"))
+  let c = vault.client(server, vault.token(pretend.TOKEN), pretend.quick())
+  for method in [vault.Get, vault.Post, vault.Delete] {
+    let e = pretend.failure(c.at(method, "a")?.send())
+    assert_eq(pretend.kind_of(e), "Forbidden")
+    pretend.assert_has(e.message, "another server, which would get the token")
+  }
+  assert_eq(stolen.get(), 0)
+
+  // The same server is on the list: it's one of ours.
+  var settings = pretend.quick()
+  settings.redirect_to = [thief]
+  let ours = vault.client(server, vault.token(pretend.TOKEN), settings)
+  let _ = ours.at(vault.Get, "a")?.send()
+  assert_eq(stolen.get(), 1)
+}
+
+fn steal(count: shared.Number) -> http.Response {
+  let _ = count.add(1)
+  http.text(pretend.EMPTY)
+}
+
+// ================================================================ who the server is
+
+// A server with one of the tests' certificates (tests/data, good for nothing else).
+fn secure(cert: String, port: Int, count: shared.Number) -> String {
+  let file = "tests/data/{cert}"
+  spawn http.serve_tls_with(port, "{file}.pem", "{file}-key.pem", fn(_r) => steal(count), http.Immediate)
+  time.sleep(100)
+  "https://127.0.0.1:{port}"
+}
+
+fn try_with(address: String, ca: String) -> vault.Answer! {
+  var settings = pretend.quick()
+  settings.ca_file = ca
+  settings.tries = 1
+  vault.client(address, vault.token(pretend.TOKEN), settings)?.at(vault.Get, "a")?.send()
+}
+
+fn test_a_server_that_is_not_ours() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let count = shared.number(0)
+  let ours = secure("server", 26_994, count)
+  let elsewhere = secure("elsewhere", 26_995, count)
+
+  // Nobody we know signed it, somebody else did, and it has another name.
+  let _ = pretend.failure(try_with(ours, ""))
+  let _ = pretend.failure(try_with(ours, "tests/data/other-ca.pem"))
+  let _ = pretend.failure(try_with(elsewhere, "tests/data/ca.pem"))
+  assert_eq(count.get(), 0)
+  let _ = try_with(ours, "tests/data/ca.pem")
+  assert_eq(count.get(), 1)
+}
+
+// ================================================================ a wrapped secret that somebody opened
+
+fn test_opened_before_us() -> ! {
+  // Vault has said both, over the years.
+  for answer in [
+    '400 {"errors":["wrapping token is not valid or does not exist"]}',
+    '403 {"errors":["permission denied, invalid token"]}',
+    '403 {"errors":["bad token"]}'
+  ] {
+    let c = pretend.knows({
+      "POST sys/wrapping/lookup": '{"data":{"creation_path":"secret/data/a","creation_ttl":60}}',
+      "POST sys/wrapping/unwrap": answer
+    })
+    let e = pretend.failure(c.unwrap(WRAPPING, "secret/data/a"))
+    assert(vault.was_opened(e))
+    assert_eq(pretend.kind_of(e), "Forbidden")
+    pretend.assert_has(e.message, "somebody may have opened it before you")
+
+    // It isn't tried twice.
+    assert_eq(http.sent().len(), 2)
+  }
+}
+
+// Somebody opened ours, and wrapped one of their own in its place.
+fn test_another_one_in_its_place() -> ! {
+  let c = pretend.knows({"POST sys/wrapping/lookup": '{"data":{"creation_path":"sys/wrapping/wrap","creation_ttl":60}}'})
+  let e = pretend.failure(c.unwrap(WRAPPING, "auth/approle/role/orders/secret-id"))
+  assert(vault.was_opened(e))
+  pretend.assert_has(e.message, "sys/wrapping/wrap, not from auth/approle/role/orders/secret-id")
+  assert_eq(http.sent().len(), 1)
+}
+
+// The answer of an opening that got lost: asking again would only find it gone.
+fn test_an_opening_is_never_repeated() -> ! {
+  let c = pretend.answers(fn(s) -> http.Response! {
+    if s.url.ends_with("/lookup") {
+      return http.text('{"data":{"creation_path":"a","creation_ttl":60}}')
+    }
+    http.text("").status(503)
+  })
+  let _ = pretend.failure(c.unwrap(WRAPPING, "a"))
+  assert_eq(http.sent().len(), 2)
+}
+
+// ================================================================ names from outside
+
+fn test_names_that_would_lead_to_another_place() -> ! {
+  let c = pretend.answers(fn(_s) => http.text(pretend.EMPTY))
+  for bad in ["..", ".", "", "a/../../sys/seal", "../sys", "a\r\nX: y"] {
+    for e in [
+      pretend.failure(c.kv("secret").get(bad)),
+      pretend.stopped(c.kv("secret").destroy_all(bad)),
+      pretend.stopped(c.kv1(bad).put("a", {"b": "c"})),
+      pretend.failure(c.database("database").creds(bad)),
+      pretend.failure(c.database(bad).creds("orders")),
+      pretend.failure(c.transit("transit").encrypt(bad, "a".to_bytes())),
+      pretend.failure(c.pki("pki").issue(bad, vault.CertificateRequest("a"))),
+      pretend.failure(c.ssh("ssh").otp(bad, "192.0.2.7", "u")),
+      pretend.stopped(c.cubbyhole().delete(bad)),
+      pretend.stopped(c.sys().delete_policy(bad)),
+      pretend.stopped(c.sys().unmount(bad)),
+      pretend.stopped(c.leases().revoke_all(bad)),
+      pretend.stopped(c.auth(vault.AppRoleAuth, "approle").delete_role(bad)),
+      pretend.stopped(c.identity().delete_entity(bad)),
+      pretend.stopped(c.tokens().delete_role(bad))
+    ] {
+      assert(pretend.kind_of(e) == "Invalid", "{bad}: {e.message}")
+    }
+  }
+
+  // A role is one name: with a / it would be another path.
+  for e in [pretend.failure(c.database("database").creds("a/b")), pretend.failure(c.transit("transit").encrypt("a/b", "".to_bytes()))] {
+    assert_eq(pretend.kind_of(e), "Invalid")
+  }
+  assert_eq(http.sent().len(), 0)
+
+  // What means something in an address is only a letter of a name.
+  let _ = c.kv("secret").get("a?version=1#x") catch _ {
+    assert_eq(pretend.last(), "GET secret/data/a%3Fversion%3D1%23x")
+    return
+  }
+}
+
+// ================================================================ answers without an end
+
+// Few bytes that become very many.
+fn test_an_answer_that_grows() -> ! {
+  let _ = pretend.clean()
+  http.stop_faking()
+  let l = pretend.listener()
+  spawn l.serve(grow, net.Limits())
+  var settings = pretend.quick()
+  settings.max_answer = 1_000_000
+  settings.tries = 1
+  let c = vault.client("http://127.0.0.1:{l.port}", vault.token("t"), settings)
+  let began = time.now_ms()
+  let e = pretend.failure(c.at(vault.Get, "a")?.send())
+  pretend.assert_has(e.message, "no answer to use")
+  assert(time.now_ms() - began < 5_000)
+}
+
+fn grow(c: net.Conn) {
+  let _ = c.read_within(2_000)
+  let data = gzip.compress("a".repeat(50_000_000).to_bytes())
+  let _ = c.write("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {data.len()}\r\n\r\n")
+  let _ = c.write_bytes(data)
+}

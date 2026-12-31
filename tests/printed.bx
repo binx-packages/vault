@@ -1,0 +1,56 @@
+// Prints everything that has a secret in it: attacks_test.bx runs it, and looks for the
+// secrets in what it wrote.
+
+import http
+import signin.secret
+import tests.pretend
+import vault
+
+let PASSWORD = "the-very-secret-password"
+let WRAPPING = "hvs.the-wrapping-token"
+
+fn main() -> ! {
+  var data = ""
+  for name in ["password", "secret_key", "security_token", "private_key", "key"] {
+    data += '"' + name + '":"' + PASSWORD + '",'
+  }
+  let body = '{"lease_id":"l","lease_duration":60,"renewable":true,"data":{' + data + '"username":"u","access_key":"AK","data":{"password":"' + PASSWORD + '"}}}'
+  var settings = pretend.quick()
+  settings.mfa = "totp:{PASSWORD}"
+  settings.headers = {"X-Gate": PASSWORD}
+  let c = pretend.answers_with(settings, fn(_s) => http.text(body))
+  dump(settings)
+  dump(c)
+  dump(c.at(vault.Post, "a")?.json({"p": PASSWORD}).secret_query("code", PASSWORD).header("X-Own", PASSWORD))
+  dump(c.at(vault.Get, "a")?.send()?)
+  dump(c.database("d").creds("r")?)
+  dump(c.kv("secret").get("a")?)
+  dump(c.amazon("aws").creds("r")?)
+  dump(c.pki("pki").issue("r", vault.CertificateRequest("a"))?)
+  dump(c.ssh("ssh").otp("r", "192.0.2.7", "u")?)
+  let k = c.database("d").keep("r")
+  let _ = k.credentials()
+  dump(k)
+  k.close()
+
+  // A client that signed in: its token is in a table that every process sees.
+  let own = vault.client(pretend.ADDRESS, vault.kept_token(vault.text(PASSWORD)), settings)
+  let _ = own.token()
+  dump(own)
+
+  dump(vault.Auth(PASSWORD))
+  dump(vault.Wrapped(WRAPPING))
+  dump(vault.token(PASSWORD))
+  dump(vault.kept_token(vault.text(PASSWORD)))
+  dump(vault.app_role(vault.text("r"), vault.text(PASSWORD)))
+  dump(vault.userpass("m", vault.text(PASSWORD)).with_code(PASSWORD))
+  dump(vault.github(vault.text(PASSWORD)))
+  dump(vault.jwt("r", vault.text(PASSWORD)))
+  dump(vault.AwsKeys("AK", PASSWORD, PASSWORD))
+  dump(vault.InitKeys([PASSWORD], [PASSWORD], [PASSWORD], [PASSWORD], PASSWORD))
+  dump(vault.DataKey(PASSWORD.to_bytes(), "c"))
+  dump(vault.NewTotpKey(key: PASSWORD))
+  dump(vault.Connection("p", password: PASSWORD))
+  dump(secret.Hidden(PASSWORD))
+  print("all printed")
+}

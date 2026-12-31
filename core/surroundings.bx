@@ -9,7 +9,6 @@
 import core.settings.{Settings}
 import env
 import json
-import limit
 
 let USUAL_ADDRESS = "https://127.0.0.1:8200"
 
@@ -69,8 +68,10 @@ fn complete(given: Settings) -> Settings! {
       s.headers[name] = text
     }
   }
-  if value("RATE_LIMIT") != "" {
-    s.rate = rate_of(value("RATE_LIMIT"))?
+  let rate = value("RATE_LIMIT")
+  if rate != "" {
+    s.rate = calls_of(rate, 0)?
+    s.burst = calls_of(rate, 1)?
   }
   s
 }
@@ -135,15 +136,14 @@ private fn is_yes(name: String) -> Bool! {
 }
 
 // "100" calls a second, or "100:200" with 200 at once after a rest.
-private fn rate_of(text: String) -> limit.Limiter! {
+private fn calls_of(text: String, at: Int) -> Int! {
   let parts = text.split(":")
-  let rate = (parts.first() ?? "").to_float() ?? 0.0
-  if not (rate >= 1.0) or rate > 1_000_000.0 or parts.len() > 2 {
+  if at == parts.len() {
+    return 0
+  }
+  let n = (parts[at].to_float() ?? 0.0).floor()
+  if not (n >= 1.0) or n > 1_000_000.0 or parts.len() > 2 {
     return Invalid("vault: VAULT_RATE_LIMIT has to be calls a second, 100, or with how many at once, 100:200")
   }
-  let l = limit.per_second(rate.floor().to_int() ?? 1)
-  if parts.len() == 2 {
-    return l.burst(number("RATE_LIMIT", parts[1])?)
-  }
-  l
+  n.to_int() ?? 1
 }

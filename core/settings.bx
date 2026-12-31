@@ -4,7 +4,6 @@
 */
 
 import core.kinds.{WhenBehind}
-import limit
 
 // A second factor that Vault wants, at a sign-in.
 type Factor {
@@ -58,11 +57,14 @@ type Settings {
   // The largest answer. Vault itself takes at most 32 MB.
   max_answer: Int = 33_554_432
 
-  // At most this many calls: limit.per_second(100). `none`: as many as you make.
-  rate: limit.Limiter? = none
+  // At most this many calls a second, and how many at once after a rest (0: as many as
+  // in a second). 0: as many as you make.
+  rate: Int = 0
+  burst: Int = 0
 
   // Headers for every call, and the code of a second factor for every call, for paths
   // that want one: "method:code".
+  #[Sensitive]
   headers: Map[String, String] = {}
   #[Sensitive]
   mfa: String = ""

@@ -31,7 +31,9 @@ type Request {
   // Without the v1/ before it, and with its names already encoded.
   path: String
 
+  #[Sensitive]
   private pairs: List[String] = []
+  #[Sensitive]
   private extra: Map[String, String] = {}
   #[Sensitive]
   private body: Bytes = "".to_bytes()
