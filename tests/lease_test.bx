@@ -166,6 +166,36 @@ fn by_token(s: http.Sent, made: shared.Number) -> http.Response! {
   s.url.contains("/creds/") ? login(made.add(1), 3600, true) : http.text(pretend.EMPTY)
 }
 
+// The token is replaced while the lease is being renewed: the new password comes after.
+fn test_a_new_token_during_a_renewal() -> ! {
+  let _ = pretend.clean()
+  let made = shared.number(0)
+  http.fake_with(fn(s) -> http.Response! {
+    if s.url.ends_with("leases/renew") {
+      time.sleep(300)
+      return renewed(1)
+    }
+    if s.url.contains("/creds/") {
+      let n = made.add(1)
+      return login(n, n == 1 ? 1 : 3600, true)
+    }
+    by_token(s, made)
+  })
+  let c = vault.client(pretend.ADDRESS, Counting(shared.number(0)), pretend.quick())
+  let k = c.database("database").keep("orders")
+  time.sleep(750)
+  let _ = c.run("gone")
+  time.sleep(400)
+  assert_eq(k.credentials()?.password, "pw-2")
+  k.close()
+  c.close()
+}
+
+fn test_a_lease_without_time() -> ! {
+  let c = pretend.answers(fn(_s) => login(1, 0, true))
+  pretend.assert_has(pretend.failure(c.database("database").keep("orders")).message, "ended before it began")
+}
+
 // Closing the client ends what was kept with it.
 fn test_closing_the_client() -> ! {
   let _ = pretend.clean()

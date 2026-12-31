@@ -58,7 +58,7 @@ type TokenLife implements Life {
 }
 
 private fn held(a: Auth) -> Held {
-  Held(Answer(200, auth: a, came_at: answer.now()), a.token, a.seconds, a.renewable and a.seconds > 0)
+  Held(Answer(200, auth: a, came_at: answer.now()), a.token, answer.seconds_of(a.seconds), a.renewable and a.seconds > 0)
 }
 
 // A token goes in a header: letters, digits and signs, with no space or line break.

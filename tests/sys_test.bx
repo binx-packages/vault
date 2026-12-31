@@ -57,7 +57,7 @@ fn test_sealing_and_starting() -> ! {
   assert(sys.leader()?.is_self)
   sys.step_down()
   assert(sys.is_initialized()?)
-  let keys = sys.initialize(vault.InitRequest(5, 3))
+  let keys = sys.initialize(vault.InitRequest())
   assert_eq(keys.root_token, "hvs.root")
   assert_eq(pretend.last(), 'POST sys/init {"secret_shares":5,"secret_threshold":3}')
   assert_eq(pretend.last_header("X-Vault-Token"), "")
@@ -139,6 +139,7 @@ fn test_audit() -> ! {
   let c = pretend.knows({
     "GET sys/audit": '{"data":{"file/":{"type":"file","path":"file/","options":{"file_path":"/var/log/vault.log"}}}}',
     "POST sys/audit/file": DONE,
+    "POST sys/audit/system": DONE,
     "DELETE sys/audit/file": DONE,
     "POST sys/audit-hash/file": '{"data":{"hash":"hmac-sha256:1"}}'
   })
@@ -146,6 +147,7 @@ fn test_audit() -> ! {
   assert_eq((sys.audits()?["file/"] ?? vault.Audit()).type, "file")
   sys.enable_audit("file", vault.NewAudit(vault.FileAudit, options: {"file_path": "/var/log/vault.log"}))
   pretend.assert_has(pretend.last(), 'POST sys/audit/file {"type":"file"')
+  sys.enable_audit("system", vault.NewAudit(vault.SyslogAudit))
   assert_eq(sys.audit_hash("file", "hvs.x")?, "hmac-sha256:1")
   sys.disable_audit("file")
 }

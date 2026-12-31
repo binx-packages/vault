@@ -19,6 +19,8 @@ fn test_an_address() -> ! {
   assert_eq(addresses.read("https://proxy.example.qc.ca/vault/", false)?.base, "https://proxy.example.qc.ca/vault")
   assert_eq(addresses.read("http://127.0.0.1:8200", false)?.base, "http://127.0.0.1:8200")
   assert_eq(addresses.read("http://[::1]:80", true)?.base, "http://[::1]")
+  env.set("NO_PROXY", "::1")
+  assert_eq(addresses.read("http://[::1]:8200", false)?.base, "http://[::1]:8200")
   let p = addresses.read("unix:///run/vault/agent.sock", false)
   assert_eq(p.socket, "/run/vault/agent.sock")
   assert_eq(p.base, "http://localhost")
@@ -208,7 +210,9 @@ fn test_what_a_failure_says() {
   // A page of a proxy says nothing, and a text of one line does.
   pretend.assert_has(problem(502, "<html>big page</html>").message, "status 502")
   pretend.assert_has(problem(502, "upstream is away\r\n").message, "upstream is away (502)")
-  let long = problem(400, '{"errors":["' + "é".repeat(2_000) + '"]}').message
+  assert_eq(problem(400, "").message, "vault: secret/data/shop: the request isn't right (400)")
+  pretend.assert_has(problem(403, "").message, "it isn't allowed")
+  let long = problem(400, '{"errors":["a' + "é".repeat(2_000) + '"]}').message
   assert(long.len() < 1_100)
   pretend.assert_has(long, "é...")
   let slow = problems.of("a", http.text("").status(429).with_header("Retry-After", "2"), [])
@@ -224,6 +228,7 @@ fn test_a_deleted_version() {
   assert_eq(destroyed.fields["destroyed"] ?? "", "true")
   assert(not vault.is_deleted(problem(404, '{"errors":[]}')))
   assert(not vault.is_deleted(problem(404, '{"data":{}}')))
+  assert(not vault.is_deleted(problem(404, "not JSON")))
 }
 
 fn test_secrets_stay_out() {
@@ -237,6 +242,15 @@ fn test_secrets_stay_out() {
   pretend.assert_lacks(text, "b<c>")
   pretend.assert_lacks(text, "u003c")
   assert_eq(text.slice(0, 13), "[hidden] abc ")
+}
+
+fn test_the_tests_themselves() -> ! {
+  assert_eq(pretend.failure(names.one("the role", "a")).message, "it worked")
+  let worked: ! = addresses.check("https://a", false)
+  assert_eq(pretend.stopped(worked).message, "it worked")
+  let c = pretend.knows({})
+  pretend.assert_has(pretend.failure(c.run("a")).message, "no rule")
+  assert_eq(pretend.last_header("X-Not-There"), "")
 }
 
 fn test_no_answer() {

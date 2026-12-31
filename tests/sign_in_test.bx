@@ -494,6 +494,18 @@ fn test_variables_that_are_refused() -> ! {
   pretend.assert_has(pretend.failure(complete("RATE_LIMIT", "1:2:3")).message, "RATE_LIMIT")
 }
 
+// The ways to sign in can be used by a way of your own.
+fn test_tokens_as_they_are() -> ! {
+  let c = pretend.answers(fn(_s) => http.text('{}'))
+  assert_eq(c.token()?.token, pretend.TOKEN)
+  let fixed = vault.token("hvs.x")
+  assert_eq(fixed.sign_in(c)?.token, "hvs.x")
+  assert(not fixed.again() and not fixed.owns())
+  let nobody = vault.no_token()
+  pretend.assert_has(pretend.failure(nobody.sign_in(c)).message, "no token")
+  assert(not nobody.again())
+}
+
 fn test_tokens_that_cannot_be() -> ! {
   let _ = pretend.clean()
   for bad in ["", "a b", "a\r\nX-Evil: 1", "é", "a".repeat(40_000)] {

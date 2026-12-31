@@ -252,6 +252,92 @@ fn test_a_given_token_that_ended() -> ! {
   assert_eq(http.sent().len(), 1)
 }
 
+// Older Vaults say the same words for both, and newer ones say more when they're asked.
+fn test_a_lookup_that_says_more() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 3600), pretend.quick(), fn(s) => only("t2", s, s.url.ends_with("lookup-self") ? "invalid token" : "permission denied"))
+  assert_eq(token_used(c)?, "t2")
+  c.close()
+}
+
+// Vault refuses it while it's being renewed.
+fn test_revoked_during_a_renewal() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 1), pretend.quick(), slow_renewal)
+  assert_eq(c.token()?.token, "t1")
+  time.sleep(750)
+  assert_eq(token_used(c)?, "t2")
+  c.close()
+}
+
+fn slow_renewal(s: http.Sent) -> http.Response! {
+  if s.url.ends_with("/renew-self") {
+    time.sleep(500)
+    return http.text(pretend.auth(token_of(s), 1, true))
+  }
+  only("t2", s, "invalid token")
+}
+
+// Renewals that make no sense: a new token.
+fn test_renewals_without_anything() -> ! {
+  for body in [pretend.EMPTY, pretend.auth("t1", 0, true)] {
+    let count = shared.number(0)
+    let c = client_with(Counting(count, 1), pretend.quick(), fn(s) => s.url.ends_with("/renew-self") ? http.text(body) : http.text('{}'))
+    let _ = c.token()
+    time.sleep(850)
+    assert_eq(c.token()?.token, "t2")
+    c.close()
+  }
+}
+
+// After it worked once, a password that is refused isn't sent again and again: Vault
+// would lock the user out.
+type OnceOnly implements vault.SignIn {
+  count: shared.Number
+
+  fn sign_in(self, _door: vault.Client) -> vault.Auth! {
+    if self.count.add(1) == 1 {
+      return vault.Auth("t1", seconds: 1, renewable: false)
+    }
+    Unauthorized("wrong password")
+  }
+}
+
+fn test_a_wrong_password_is_not_repeated() -> ! {
+  let count = shared.number(0)
+  let c = client_with(OnceOnly(count), pretend.quick(), fn(_s) => http.text('{}'))
+  assert_eq(c.token()?.token, "t1")
+  time.sleep(1_100)
+  assert_eq(count.get(), 2)
+  assert_eq(pretend.failure(c.token()).message, "wrong password")
+  assert_eq(count.get(), 3)
+  c.close()
+}
+
+// One that can't be had again: when it ends, that's said, and nobody is asked.
+type OnlyOne implements vault.SignIn {
+  count: shared.Number
+
+  fn sign_in(self, _door: vault.Client) -> vault.Auth! {
+    vault.Auth("t{self.count.add(1)}", seconds: 1, renewable: true)
+  }
+
+  fn again(self) -> Bool {
+    false
+  }
+}
+
+fn test_one_that_cannot_be_had_again() -> ! {
+  let count = shared.number(0)
+  let c = client_with(OnlyOne(count), pretend.quick(), fn(_s) => pretend.error_answer(403, "no more"))
+  assert_eq(c.token()?.token, "t1")
+  time.sleep(1_100)
+  let e = pretend.failure(c.token())
+  assert(vault.token_ended(e))
+  assert_eq(count.get(), 1)
+  c.close()
+}
+
 // ================================================================ closing
 
 fn test_closing() -> ! {

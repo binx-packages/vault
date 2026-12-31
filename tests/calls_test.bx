@@ -121,6 +121,12 @@ fn test_a_very_deep_answer() -> ! {
   let deep = '{"data":' + '{"a":'.repeat(5_000) + "1" + "\}".repeat(5_000) + "\}"
   let c = pretend.answers(fn(_s) => http.text(deep))
   assert_eq(pretend.kind_of(pretend.failure(c.at(vault.Get, "a")?.send())), "Failed")
+
+  // One that is only a little too deep.
+  let less = '{"data":' + '{"a":'.repeat(110) + "1" + "\}".repeat(110) + "\}"
+  let c2 = pretend.answers(fn(_s) => http.text(less))
+  let _ = pretend.failure(c2.at(vault.Get, "a")?.send()?.data())
+  assert_eq(vault.Answer(200).came_at, 0)
 }
 
 fn test_leases_and_numbers_from_outside() -> ! {

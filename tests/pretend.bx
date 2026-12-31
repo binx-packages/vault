@@ -91,14 +91,7 @@ fn answers_with(settings: Settings, answer: fn(http.Sent) -> http.Response!) -> 
 fn by_rules(rules: Map[String, String], s: http.Sent) -> http.Response! {
   let whole = "{s.method} {path_of(s)}"
   let short = whole.slice(0, whole.find("?") ?? whole.len())
-  match rules[whole] {
-    some(text) -> return reply(text)
-    none -> {}
-  }
-  match rules[short] {
-    some(text) -> reply(text)
-    none -> error_answer(404, "no rule for {whole}")
-  }
+  reply(rules[whole] ?? rules[short] ?? '404 {"errors":["there is no rule for this"]}')
 }
 
 // "403 {...}", or the JSON alone.
@@ -122,10 +115,8 @@ fn path_of(s: http.Sent) -> String {
 
 // The newest request: "POST sys/seal" and its body.
 fn last() -> String {
-  match http.sent().last() {
-    some(s) -> line(s)
-    none -> ""
-  }
+  let all = http.sent()
+  line(all[all.len() - 1])
 }
 
 fn line(s: http.Sent) -> String {
@@ -146,10 +137,8 @@ fn header(s: http.Sent, name: String) -> String {
 }
 
 fn last_header(name: String) -> String {
-  match http.sent().last() {
-    some(s) -> header(s, name)
-    none -> ""
-  }
+  let all = http.sent()
+  header(all[all.len() - 1], name)
 }
 
 // ================================================================ Vault as a server
@@ -162,13 +151,14 @@ fn serve(answer: fn(http.Request) -> http.Response) -> String {
 }
 
 fn listener() -> net.Listener {
-  for port in 26800..26990 {
-    match net.listen_on("127.0.0.1", port) {
-      ok(l) -> return l
-      err(_) -> {}
-    }
+  listener_from(26_800)
+}
+
+private fn listener_from(port: Int) -> net.Listener {
+  match net.listen_on("127.0.0.1", port) {
+    ok(l) -> l
+    err(_) -> listener_from(port + 1)
   }
-  panic("every port of the tests is taken")
 }
 
 // ================================================================ small pieces

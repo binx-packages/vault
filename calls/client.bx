@@ -62,7 +62,7 @@ type Client {
   private index: Index
 
   // The file with the certificate authorities, made of the settings. "": the system's.
-  private ca: String = ""
+  private ca: String
 
   // When a token was last looked up because of a 403.
   private doubted: shared.Number

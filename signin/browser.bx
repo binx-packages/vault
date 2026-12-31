@@ -33,8 +33,8 @@ private type Came {
 }
 
 type Browser implements SignIn {
-  role: String = ""
-  mount: String = "oidc"
+  role: String
+  mount: String
 
   // Shows the page's address to the person, or opens it. The program decides how.
   show: fn(String)

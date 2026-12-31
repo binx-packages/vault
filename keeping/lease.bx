@@ -24,7 +24,10 @@ type LeaseLife implements Life {
   fn fetch(self) -> Held! {
     let a = self.request.send()
     if a.lease_id != "" {
-      return Held(a, a.lease_id, a.lease_seconds, a.renewable and a.lease_seconds > 0)
+      if a.lease_seconds == 0 {
+        return Invalid("vault: {self.request.path}: this lease has ended before it began")
+      }
+      return Held(a, a.lease_id, a.lease_seconds, a.renewable)
     }
 
     // A password that Vault changes now and then has no lease, but says until when it's

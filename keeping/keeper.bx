@@ -16,6 +16,9 @@ import process
 import shared
 import time
 
+// How often whoever waits looks whether it was closed.
+let LOOK_MS = 200
+
 // What everybody reads, and until when it's good, in milliseconds. 0: for ever.
 private type Entry {
   held: Held
@@ -69,10 +72,17 @@ type Keeper {
     if self.open.get() == 0 {
       return Unavailable("vault: this was closed")
     }
-    let reply: Channel[Held!] = channel()
+    let reply: Channel[Held!] = channel(1)
     self.box.send(Need(refused, reply))
-    let late: Held! = Unavailable("vault: it didn't come in time")
-    reply.receive_within(self.settings.token_limit_ms + 5_000).value() ?? late
+
+    // The keeper always answers, unless it's closed in the meantime.
+    while self.open.get() == 1 {
+      match reply.receive_within(LOOK_MS).value() {
+        some(got) -> return got
+        none -> {}
+      }
+    }
+    Unavailable("vault: this was closed")
   }
 
   // Tells `other` when this one has something new, until `forget`.
@@ -121,6 +131,11 @@ fn new_id() -> Int {
 // ================================================================ the process
 
 private type State {
+  // The pause after the next failure.
+  rest_ms: Int
+
+  // The last one.
+  failure: Held!
   entry: Entry? = none
 
   // How long it lived when it was new, in seconds.
@@ -146,15 +161,12 @@ private type State {
   #[Sensitive]
   refused: String = ""
 
-  // After a failure: what it was, until when nobody asks again, and the pause after the
-  // next one.
-  failure: Error? = none
+  // Until when nobody asks again after a failure.
   rest_until: Int = 0
-  rest_ms: Int = 0
 }
 
 private fn keep(k: Keeper, tell: fn(Held)) {
-  var s = State(rest_ms: k.settings.rest_ms)
+  var s = State(k.settings.rest_ms, Unavailable("vault: nobody asked yet"))
   var listeners: Map[Int, Channel[Ask]] = {}
 
   while true {
@@ -198,27 +210,8 @@ private fn keep(k: Keeper, tell: fn(Held)) {
         }
         let _ = k.open.swap(1, 0)
         let _ = k.table.forget("now")
-        tell_all(s.waiting, closed())
-        drain(k.box)
         return
       }
-    }
-  }
-}
-
-private fn closed() -> Held! {
-  Unavailable("vault: this was closed")
-}
-
-// Whoever asked at the very moment it was closed gets an answer too.
-private fn drain(box: Channel[Ask]) {
-  while true {
-    match box.receive_within(1_000).value() {
-      some(m) -> match m {
-        Need(_, reply) -> reply.send(closed())
-        _ -> {}
-      }
-      none -> return
     }
   }
 }
@@ -236,10 +229,6 @@ private fn tell_all(waiting: List[Channel[Held!]], what: Held!) {
   }
 }
 
-private fn refusal(e: Error) -> Held! {
-  e
-}
-
 // The next message, `none` when it's time for what was planned.
 private fn next(box: Channel[Ask], s: State) -> Ask? {
   if s.act_at == 0 or s.busy {
@@ -249,36 +238,17 @@ private fn next(box: Channel[Ask], s: State) -> Ask? {
   box.receive_within(wait > 0 ? wait : 0).value()
 }
 
-private fn held_id(s: State) -> String {
-  match s.entry {
-    some(e) -> e.held.id
-    none -> ""
-  }
-}
-
-private fn is_good(s: State, now: Int) -> Bool {
-  match s.entry {
-    some(e) -> e.good(now)
-    none -> false
-  }
-}
-
 private fn needed(k: Keeper, given: State, refused: String, reply: Channel[Held!]) -> State {
   var s = given
-  let now = now_ms()
-  if refused != "" and refused == held_id(s) {
+  if refused != "" and refused == s.last {
     // It ended before its time: somebody revoked it.
     s.entry = none
     s.refused = refused
     s.rest_until = 0
     let _ = k.table.forget("now")
-    if not k.life.again() {
-      s.failure = Unauthorized("vault: the token isn't good any more, and there's no way to get another", {"token": "ended"})
-      s.rest_until = now + FOR_EVER
-      s.act_at = 0
-    }
   }
 
+  let now = now_ms()
   match s.entry {
     some(e) -> {
       if e.good(now) {
@@ -288,10 +258,14 @@ private fn needed(k: Keeper, given: State, refused: String, reply: Channel[Held!
     }
     none -> {}
   }
+  if s.last != "" and not k.life.again() {
+    reply.send(Unauthorized("vault: the token has ended, and there's no way to get another", {"token": "ended"}))
+    return s
+  }
 
   // Until the rest is over, everybody gets the same failure.
   if now < s.rest_until {
-    reply.send(refusal(s.failure ?? Unavailable("vault: it can't be had")))
+    reply.send(s.failure)
     return s
   }
   s.waiting.push(reply)
@@ -299,23 +273,21 @@ private fn needed(k: Keeper, given: State, refused: String, reply: Channel[Held!
   begin(k, s)
 }
 
-// Ten years, in milliseconds.
-let FOR_EVER = 315_360_000_000
-
 // Begins what there is to do, in a process of its own.
 private fn begin(k: Keeper, given: State) -> State {
   var s = given
   if not s.busy {
     s.busy = true
     s.act_at = 0
-    spawn watch(k, s.replace ? none : held(s))
+    spawn watch(k, to_renew(s))
   }
   s
 }
 
-private fn held(s: State) -> Held? {
+// What is renewed, `none` for getting a new one.
+private fn to_renew(s: State) -> Held? {
   match s.entry {
-    some(e) -> e.held
+    some(e) -> if s.replace { none } else { e.held }
     none -> none
   }
 }
@@ -350,7 +322,6 @@ private fn received(k: Keeper, given: State, h: Held, renewed: Bool) -> State {
   k.table.put("now", e)
   s.entry = e
   s.last = h.id
-  s.failure = none
   s.rest_until = 0
   s.rest_ms = k.settings.rest_ms
   tell_all(s.waiting, h)
@@ -381,38 +352,36 @@ private fn failed(k: Keeper, given: State, e: Error, renewed: Bool) -> State {
   let longer = s.rest_ms * 2
   s.rest_ms = longer < k.settings.longest_rest_ms ? longer : k.settings.longest_rest_ms
   let later = is_unavailable(e)
-  let again = k.life.again()
 
   if renewed {
-    // Vault doesn't renew it, or only a quarter of its life is left: a new one.
-    let ends_at = match s.entry {
-      some(old) -> old.ends_at
+    // How much of its life is left. Nothing, when Vault refused it in the meantime.
+    let left = match s.entry {
+      some(old) -> old.ends_at - now
       none -> 0
     }
-    s.replace = again and (not later or ends_at - now < s.first_seconds * 250)
-    s.act_at = if s.replace and (not later or s.waiting.len() > 0) {
+
+    // Vault doesn't renew it, or only a quarter of its life is left: a new one.
+    s.replace = k.life.again() and (not later or left < s.first_seconds * 250)
+    s.act_at = if s.replace {
       now
-    } else if later and is_good(s, now) {
+    } else if later and left > 0 {
       now + pause
     } else {
       0
-    }
-    if not again and s.waiting.len() > 0 {
-      tell_all(s.waiting, refusal(e))
-      s.waiting = []
     }
     return s
   }
 
   s.failure = e
   s.rest_until = now + pause
-  tell_all(s.waiting, refusal(e))
+  tell_all(s.waiting, s.failure)
   s.waiting = []
 
-  // The first one was never there: whoever needs it asks. After that, it's worth trying
-  // until there's one again.
+  // When Vault doesn't answer, it's worth trying until there's one again. A refusal isn't:
+  // the next one who needs it asks, or a wrong password would be sent for ever, and lock
+  // the user out. Nor is it when there never was one.
   s.replace = true
-  s.act_at = s.first_seconds > 0 ? now + pause : 0
+  s.act_at = s.last != "" and later ? now + pause : 0
   s
 }
 

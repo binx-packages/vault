@@ -188,7 +188,8 @@ private fn auth_of(a: AuthJson) -> Auth? {
     a.accessor ?? "",
     a.policies ?? [],
     a.metadata ?? {},
-    seconds_of(a.lease_duration),
+    // 0 is for ever; less than that makes no sense, and isn't for ever.
+    a.lease_duration < 0 ? 1 : seconds_of(a.lease_duration),
     a.renewable,
     a.token_type ?? "",
     a.entity_id ?? "",

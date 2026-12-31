@@ -133,6 +133,7 @@ fn test_the_keys() -> ! {
   assert_eq(pretend.last(), "POST transit/keys/cards/rotate")
   t.change_key("cards", vault.KeyChange(deletion_allowed: true))
   assert_eq(pretend.last(), 'POST transit/keys/cards/config {"deletion_allowed":true}')
+  t.change_key("cards", vault.KeyChange(min_decryption_version: 2))
   t.trim_key("cards", 2)
   assert_eq(pretend.last(), 'POST transit/keys/cards/trim {"min_available_version":2}')
   t.delete_key("cards")
