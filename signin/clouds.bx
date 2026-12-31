@@ -64,12 +64,12 @@ type GoogleMachine implements SignIn {
   }
 
   fn sign_in(self, door: Client) -> Auth! {
-    let mount = names.several("the mount", self.mount)
+    let path = names.path('auth/{+mount}/login', {"mount": self.mount})
     let account = names.one("the account", self.account)
     let audience = url.encode("http://vault/{self.role}")
     let address = "http://{MACHINE}/computeMetadata/v1/instance/service-accounts/{account}/identity?audience={audience}&format=full"
     let jwt = ask_machine("Google", address, {"Metadata-Flavor": "Google"})
-    door.sign_in_at("auth/{mount}/login", RoleAndJwt(self.role, jwt))
+    door.sign_in_at(path, RoleAndJwt(self.role, jwt))
   }
 }
 
@@ -131,7 +131,7 @@ type AzureMachine implements SignIn {
   }
 
   fn sign_in(self, door: Client) -> Auth! {
-    let mount = names.several("the mount", self.mount)
+    let path = names.path('auth/{+mount}/login', {"mount": self.mount})
     let headers = {"Metadata": "true"}
     let which = self.client_id == "" ? "" : "&client_id={url.encode(self.client_id)}"
     let base = "http://{MACHINE}/metadata"
@@ -151,7 +151,7 @@ type AzureMachine implements SignIn {
       c.vmScaleSetName == "" ? c.name : "",
       c.vmScaleSetName
     )
-    door.sign_in_at("auth/{mount}/login", body)
+    door.sign_in_at(path, body)
   }
 }
 
@@ -213,7 +213,7 @@ type AwsIam implements SignIn {
   }
 
   fn sign_in(self, door: Client) -> Auth! {
-    let mount = names.several("the mount", self.mount)
+    let path = names.path('auth/{+mount}/login', {"mount": self.mount})
     let make = self.keys
     let keys = make()
     if keys.access_key == "" or keys.secret_key == "" {
@@ -232,7 +232,7 @@ type AwsIam implements SignIn {
       base64.encode(ASK_WHO.to_bytes()),
       base64.encode(json.encode(headers).to_bytes())
     )
-    let request = door.at(kinds.Post, "auth/{mount}/login")?.json(body).hide([keys.secret_key, keys.session_token])
+    let request = door.at(kinds.Post, path)?.json(body).hide([keys.secret_key, keys.session_token])
     door.signed_in(request.safe_to_repeat())
   }
 }

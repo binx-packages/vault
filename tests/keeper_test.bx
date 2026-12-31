@@ -1,0 +1,295 @@
+// Tokens and leases that stay good: once for everybody, renewed before the end, a new one
+// when they can't be, and never one that has ended.
+
+import core.settings.{Settings}
+import http
+import shared
+import tests.pretend
+import time
+import vault
+
+// A sign-in of the tests' own: tokens t1, t2... that live `seconds`.
+type Counting implements vault.SignIn {
+  count: shared.Number
+  seconds: Int
+  renewable: Bool = true
+  takes_ms: Int = 0
+
+  fn sign_in(self, _door: vault.Client) -> vault.Auth! {
+    let n = self.count.add(1)
+    time.sleep(self.takes_ms)
+    vault.Auth("t{n}", seconds: self.seconds, renewable: self.renewable)
+  }
+}
+
+fn client_with(how: vault.SignIn, settings: Settings, answer: fn(http.Sent) -> http.Response!) -> vault.Client! {
+  let _ = pretend.clean()
+  http.fake_with(answer)
+  vault.client(pretend.ADDRESS, how, settings)
+}
+
+fn token_of(s: http.Sent) -> String {
+  pretend.header(s, "X-Vault-Token")
+}
+
+// Renews for `seconds` each time, and says yes to the rest.
+fn renewing(renewals: shared.Number, seconds: Int, s: http.Sent) -> http.Response! {
+  if s.url.ends_with("/renew-self") {
+    let _ = renewals.add(1)
+    return http.text(pretend.auth(token_of(s), seconds, true))
+  }
+  http.text('{"data":{"token":"' + token_of(s) + '"}}')
+}
+
+fn ask(c: vault.Client, out: Channel[String]) {
+  match c.token() {
+    ok(a) -> out.send(a.token)
+    err(e) -> out.send(e.message)
+  }
+}
+
+fn token_used(c: vault.Client) -> String! {
+  c.at(vault.Get, "a")?.send()?.text("token")
+}
+
+fn test_asked_once_for_everybody() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 3600, takes_ms: 50), pretend.quick(), fn(s) => renewing(count, 1, s))
+
+  // Making the client asks nobody.
+  assert_eq(count.get(), 0)
+  let out: Channel[String] = channel(50)
+  for _ in 0..50 {
+    spawn ask(c, out)
+  }
+  for _ in 0..50 {
+    assert_eq(out.receive() ?? "", "t1")
+  }
+  assert_eq(count.get(), 1)
+  assert_eq(token_used(c)?, "t1")
+  c.close()
+}
+
+fn test_renewed_before_the_end() -> ! {
+  let count = shared.number(0)
+  let renewals = shared.number(0)
+  let c = client_with(Counting(count, 1), pretend.quick(), fn(s) => renewing(renewals, 1, s))
+  assert_eq(token_used(c)?, "t1")
+  for _ in 0..25 {
+    time.sleep(100)
+    assert_eq(token_used(c)?, "t1")
+  }
+  assert_eq(count.get(), 1)
+  assert(renewals.get() >= 3)
+  c.close()
+}
+
+// Its longest life comes closer: a new one while the old one still works.
+fn test_a_renewal_that_gives_little() -> ! {
+  let count = shared.number(0)
+  let renewals = shared.number(0)
+  let c = client_with(Counting(count, 4), pretend.quick(), fn(s) => renewing(renewals, 1, s))
+  assert_eq(token_used(c)?, "t1")
+  time.sleep(3_200)
+  assert_eq(token_used(c)?, "t2")
+  assert_eq(renewals.get(), 1)
+  c.close()
+}
+
+fn test_one_that_cannot_be_renewed() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 1, renewable: false), pretend.quick(), fn(s) => renewing(count, 1, s))
+  assert_eq(token_used(c)?, "t1")
+  time.sleep(850)
+  assert_eq(token_used(c)?, "t2")
+  c.close()
+}
+
+// Vault says no to the renewal: sign in again, before the old one ends.
+fn test_a_renewal_that_is_refused() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 1), pretend.quick(), fn(s) => s.url.ends_with("/renew-self") ? pretend.error_answer(403, "no") : renewing(count, 1, s))
+  assert_eq(token_used(c)?, "t1")
+  time.sleep(850)
+  assert_eq(c.token()?.token, "t2")
+  c.close()
+}
+
+// Vault is away while the token ends: what has ended is never given, and all is well
+// again when it comes back.
+fn test_vault_is_away_for_a_while() -> ! {
+  let count = shared.number(0)
+  let away = shared.number(0)
+  let how = Shaky(count, away)
+  let c = client_with(how, pretend.quick(), fn(s) => away.get() == 1 ? pretend.error_answer(500, "away") : renewing(count, 1, s))
+  assert_eq(c.token()?.token, "t1")
+  away.set(1)
+  time.sleep(1_100)
+  let e = pretend.failure(c.token())
+  assert_eq(pretend.kind_of(e), "Unavailable")
+  away.set(0)
+  time.sleep(50)
+  assert_eq(c.token()?.token, "t2")
+  c.close()
+}
+
+type Shaky implements vault.SignIn {
+  count: shared.Number
+  away: shared.Number
+
+  fn sign_in(self, _door: vault.Client) -> vault.Auth! {
+    if self.away.get() == 1 {
+      return Unavailable("Vault is away")
+    }
+    vault.Auth("t{self.count.add(1)}", seconds: 1, renewable: true)
+  }
+}
+
+// Until the pause is over, everybody gets the same failure: Vault isn't asked by each.
+fn test_a_pause_after_a_failure() -> ! {
+  let count = shared.number(0)
+  var settings = pretend.quick()
+  settings.rest_ms = 300
+  settings.longest_rest_ms = 300
+  let c = client_with(Refusing(count), settings, fn(_s) => http.text('{}'))
+  for _ in 0..20 {
+    assert_eq(pretend.failure(c.token()).message, "wrong password")
+  }
+  assert_eq(count.get(), 1)
+  time.sleep(350)
+  let _ = pretend.failure(c.token())
+  assert_eq(count.get(), 2)
+  c.close()
+}
+
+type Refusing implements vault.SignIn {
+  count: shared.Number
+
+  fn sign_in(self, _door: vault.Client) -> vault.Auth! {
+    let _ = self.count.add(1)
+    Unauthorized("wrong password")
+  }
+}
+
+type Crashing implements vault.SignIn {
+  private secret: String = "the-secret-of-the-crash"
+
+  fn sign_in(self, _door: vault.Client) -> vault.Auth! {
+    panic("I had {self.secret}")
+  }
+}
+
+type Endless implements vault.SignIn {
+  private long_ms: Int = 60_000
+
+  fn sign_in(self, _door: vault.Client) -> vault.Auth! {
+    time.sleep(self.long_ms)
+    vault.Auth("late")
+  }
+}
+
+fn test_one_that_crashes_or_never_ends() -> ! {
+  let c = client_with(Crashing(), pretend.quick(), fn(_s) => http.text('{}'))
+  let e = pretend.failure(c.token())
+  pretend.assert_has(e.message, "crashed")
+  pretend.assert_lacks(e.message, "the-secret")
+  c.close()
+
+  var settings = pretend.quick()
+  settings.token_limit_ms = 100
+  let slow = client_with(Endless(), settings, fn(_s) => http.text('{}'))
+  let began = time.now_ms()
+  pretend.assert_has(pretend.failure(slow.token()).message, "too long")
+  assert(time.now_ms() - began < 1_000)
+  slow.close()
+}
+
+// ================================================================ tokens that end before their time
+
+fn only(good: String, s: http.Sent, why: String) -> http.Response! {
+  if token_of(s) == good {
+    return http.text('{"data":{"token":"' + good + '"}}')
+  }
+  pretend.error_answer(403, why)
+}
+
+fn test_a_token_that_was_revoked() -> ! {
+  for why in ["permission denied, invalid token", "permission denied"] {
+    let count = shared.number(0)
+    let c = client_with(Counting(count, 3600), pretend.quick(), fn(s) => only("t2", s, why))
+
+    // Vault says so, or the token is looked up: a new one, and the call works.
+    assert_eq(token_used(c)?, "t2")
+    assert_eq(count.get(), 2)
+    c.close()
+  }
+}
+
+// A path that isn't allowed isn't a token that ended.
+fn test_a_path_that_is_not_allowed() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 3600), pretend.quick(), fn(s) => s.url.ends_with("lookup-self") ? http.text('{"data":{}}') : pretend.error_answer(403, "permission denied"))
+  assert_eq(pretend.kind_of(pretend.failure(token_used(c))), "Forbidden")
+  assert_eq(count.get(), 1)
+  c.close()
+
+  // And it isn't looked up for each call.
+  var settings = pretend.quick()
+  settings.doubt_ms = 60_000
+  let c2 = client_with(Counting(count, 3600), settings, fn(_s) => pretend.error_answer(403, "permission denied"))
+  for _ in 0..5 {
+    let _ = pretend.failure(token_used(c2))
+  }
+  let lookups = pretend.lines().filter(fn(l) => l.contains("lookup-self")).len()
+  assert_eq(lookups, 1)
+  c2.close()
+}
+
+fn test_a_given_token_that_ended() -> ! {
+  let c = pretend.answers(fn(_s) => pretend.error_answer(403, "permission denied, invalid token"))
+  let e = pretend.failure(token_used(c))
+  assert(vault.token_ended(e))
+  assert_eq(http.sent().len(), 1)
+}
+
+// ================================================================ closing
+
+fn test_closing() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 3600), pretend.quick(), fn(s) => renewing(count, 1, s))
+  assert_eq(token_used(c)?, "t1")
+  c.close()
+  assert_eq(pretend.last(), "POST auth/token/revoke-self")
+  assert_eq(pretend.last_header("X-Vault-Token"), "t1")
+  pretend.assert_has(pretend.failure(c.token()).message, "was closed")
+  c.close()
+  assert_eq(http.sent().len(), 2)
+
+  var settings = pretend.quick()
+  settings.revoke_on_close = false
+  let c2 = client_with(Counting(count, 3600), settings, fn(s) => renewing(count, 1, s))
+  assert_eq(token_used(c2)?, "t2")
+  c2.close()
+  assert_eq(http.sent().len(), 1)
+}
+
+// Whoever waits when it's closed isn't left waiting.
+fn test_closing_while_somebody_waits() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 3600, takes_ms: 2_000), pretend.quick(), fn(_s) => http.text('{}'))
+  let out: Channel[String] = channel(1)
+  spawn ask(c, out)
+  time.sleep(50)
+  c.close()
+  pretend.assert_has(out.receive_within(500).value() ?? "nothing", "was closed")
+}
+
+fn test_a_token_for_ever() -> ! {
+  let count = shared.number(0)
+  let c = client_with(Counting(count, 0), pretend.quick(), fn(s) => renewing(count, 1, s))
+  assert_eq(token_used(c)?, "t1")
+  time.sleep(50)
+  assert_eq(token_used(c)?, "t1")
+  assert_eq(pretend.lines().filter(fn(l) => l.contains("renew")).len(), 0)
+  c.close()
+}

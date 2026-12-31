@@ -116,7 +116,7 @@ type Request {
   }
 
   // The same request one word further: "transit/keys/cards" and "rotate". For fixed words
-  // only: names go through `vault.path`.
+  // only: names go through `client.at`.
   fn with_path_end(self, word: String) -> Request {
     var r = self
     r.path = "{r.path}/{word}"

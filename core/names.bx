@@ -16,7 +16,8 @@ import url
 
   Each name is one part of the path. With a +, it may have several, with / between them.
   Invalid when one is empty, `.` or `..`, ends with a point (Vault can't find those), or
-  has a control character in it.
+  has a control character in it. The path is for `client.at`, `client.read` and the like,
+  which encode it.
 */
 fn path(template: String, names: Map[String, String]) -> String! {
   var out: List[String] = []
@@ -36,15 +37,16 @@ fn path(template: String, names: Map[String, String]) -> String! {
     let many = word.starts_with("+")
     let name = many ? word.slice(1, word.len()) : word
     let value = names[name] ?? ""
-    out.push(many ? several(name, value)? : one(name, value)?)
+    let _ = many ? several(name, value)? : one(name, value)?
+    out.push(many ? without_slash(value) : value)
     at = close + 1
   }
   out.join("")
 }
 
-// A name with / in it: "shop/db". One / at the end doesn't matter.
+// A name with / in it, encoded: "shop/db". One / at the end doesn't matter.
 fn several(what: String, value: String) -> String! {
-  let whole = value.ends_with("/") ? value.slice(0, value.len() - 1) : value
+  let whole = without_slash(value)
   if not whole.contains("/") {
     return one(what, whole)
   }
@@ -55,7 +57,7 @@ fn several(what: String, value: String) -> String! {
   out.join("/")
 }
 
-// A name that is one part of a path.
+// A name that is one part of a path, encoded.
 fn one(what: String, value: String) -> String! {
   if value == "" {
     return bad(what, "is missing, or empty")
@@ -73,6 +75,10 @@ fn one(what: String, value: String) -> String! {
     }
   }
   url.encode(value)
+}
+
+private fn without_slash(value: String) -> String {
+  value.ends_with("/") ? value.slice(0, value.len() - 1) : value
 }
 
 private fn bad(what: String, why: String) -> Error {

@@ -35,9 +35,9 @@ type SignedToken implements SignIn {
   }
 
   fn sign_in(self, door: Client) -> Auth! {
-    let mount = names.several("the mount", self.mount)
+    let path = names.path('auth/{+mount}/login', {"mount": self.mount})
     let text = secret.read(self.jwt, "the signed token", door.settings.max_file)
-    door.sign_in_at("auth/{mount}/login", JwtBody(self.role, text))
+    door.sign_in_at(path, JwtBody(self.role, text))
   }
 }
 
@@ -59,7 +59,7 @@ type OwnCertificate implements SignIn {
     if door.settings.certificate == "" {
       return Invalid("vault: signing in with a certificate needs one: Settings(certificate: ..., certificate_key: ...)")
     }
-    let mount = names.several("the mount", self.mount)
-    door.sign_in_at("auth/{mount}/login", CertBody(self.role))
+    let path = names.path('auth/{+mount}/login', {"mount": self.mount})
+    door.sign_in_at(path, CertBody(self.role))
   }
 }

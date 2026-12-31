@@ -39,6 +39,7 @@ let NAMES = [
 // Nobody listens there: a request that no test expected ends on this computer.
 let NOWHERE = "http://127.0.0.1:9"
 let ADDRESS = "https://vault.example.qc.ca:8200"
+let EMPTY = '{"data":{}}'
 let TOKEN = "hvs.token-of-the-tests"
 
 // An empty computer: no variables, and a home with nothing in it. Gives the home.

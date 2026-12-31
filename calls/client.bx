@@ -118,7 +118,7 @@ type Client {
     Request(self, method, names.several("the path", path)?)
   }
 
-  // The same with a path that `vault.path` made, or that has only fixed words.
+  // The same with a path that is encoded already, or that has only fixed words.
   fn request(self, method: Method, path: String) -> Request {
     Request(self, method, path)
   }

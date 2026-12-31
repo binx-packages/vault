@@ -122,9 +122,15 @@ fn test_redirects_that_steal() -> ! {
 
 fn test_paths() -> ! {
   assert_eq(vault.path('database/creds/{role}', {"role": "orders"})?, "database/creds/orders")
-  assert_eq(vault.path('{+mount}/data/{+name}', {"mount": "kv/shop", "name": "shop/db é/"})?, "kv/shop/data/shop/db%20%C3%A9")
+  assert_eq(vault.path('{+mount}/data/{+name}', {"mount": "kv/shop", "name": "shop/db é/"})?, "kv/shop/data/shop/db é")
   assert_eq(vault.path("sys/seal", {})?, "sys/seal")
-  assert_eq(vault.path('{a}{b}', {"a": "x", "b": "?#%"})?, "x%3F%23%25")
+  assert_eq(vault.path('{a}{b}', {"a": "x", "b": "?#%"})?, "x?#%")
+}
+
+fn test_names_are_encoded_once() -> ! {
+  let c = pretend.answers(fn(_s) => http.text('{}'))
+  let _ = c.run(vault.path('kv/{name}/x', {"name": "a?b#c%2Fd é"})?)
+  assert_eq(pretend.last(), "POST kv/a%3Fb%23c%252Fd%20%C3%A9/x")
 }
 
 fn test_names_that_lead_somewhere_else() {
