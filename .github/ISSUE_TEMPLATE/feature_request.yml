@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping improve gcp!
+        Thanks for helping improve vault!
 
   - type: textarea
     id: problem

@@ -1,5 +1,5 @@
-# Every push and pull request runs the package's tests (pretend servers, no account at
-# Google needed) on Linux and macOS, with 100% coverage required (test.sh). Once a week too, so a new BinX that
+# Every push and pull request runs the package's tests (pretend servers, no real
+# Vault needed) on Linux and macOS, with 100% coverage required (test.sh). Once a week too, so a new BinX that
 # breaks something shows up even when nothing here changed.
 name: tests
 
@@ -8,7 +8,7 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    - cron: "17 5 * * 3"
+    - cron: "41 5 * * 4"
 
 jobs:
   test:
@@ -35,10 +35,13 @@ jobs:
       - run: ./test.sh
 
       # The packages it uses reach what binx.json allows them, and no more.
-      - run: binx check --permissions gcp.bx
+      - run: binx check --permissions vault.bx
 
       # The examples still run. They ask nobody outside of the computer.
       - run: |
           cd examples
-          for one in storage orders key; do binx check $one.bx || exit 1; done
-          for one in storage orders key; do HTTPS_PROXY=http://127.0.0.1:9 binx run $one.bx || exit 1; done
+          for one in shop orders cards parcel; do binx check $one.bx || exit 1; done
+          for one in shop orders cards parcel; do HTTPS_PROXY=http://127.0.0.1:9 binx run $one.bx || exit 1; done
+
+      # The test for a real server compiles. There's none here, so it skips.
+      - run: binx test interop
