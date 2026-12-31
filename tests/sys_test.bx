@@ -1,0 +1,395 @@
+// Running a Vault: health, seal, mounts, policies, tokens, ways to sign in.
+
+import base64
+import http
+import tests.pretend
+import vault
+
+let DONE = "204 "
+
+// ================================================================ is it well?
+
+fn health(body: String) -> vault.State! {
+  let c = pretend.answers(fn(_s) => http.text(body))
+  let h = c.sys().health()
+  assert_eq(pretend.last_header("X-Vault-Token"), "")
+  pretend.assert_has(pretend.last(), "standbycode=200")
+  h.state
+}
+
+fn test_health() -> ! {
+  assert(health('{"initialized":true,"sealed":false,"standby":false,"version":"1.20.0"}')? == vault.Active)
+  assert(health('{"initialized":true,"sealed":true,"standby":true}')? == vault.Sealed)
+  assert(health('{"initialized":false,"sealed":true,"standby":true}')? == vault.Uninitialized)
+  assert(health('{"initialized":true,"standby":true,"ha_connection_healthy":true}')? == vault.Standby)
+  assert(health('{"initialized":true,"standby":true,"ha_connection_healthy":false}')? == vault.CutOff)
+  assert(health('{"initialized":true,"standby":true,"performance_standby":true}')? == vault.PerformanceStandby)
+  assert(health('{"initialized":true,"replication_dr_mode":"secondary"}')? == vault.DisasterSecondary)
+  assert(health('{"initialized":true,"removed_from_cluster":true}')? == vault.Removed)
+
+  let c = pretend.answers(fn(_s) => http.text('{"initialized":true,"version":"1.20.0"}'))
+  assert(c.sys().is_ready())
+  assert_eq(c.sys().health()?.version, "1.20.0")
+  let sealed = pretend.answers(fn(_s) => http.text('{"initialized":true,"sealed":true}'))
+  assert(not sealed.sys().is_ready())
+  let away = pretend.answers(fn(_s) -> http.Response! { Unavailable("away") })
+  assert(not away.sys().is_ready())
+  assert(not vault.Health().is_ready())
+}
+
+fn test_sealing_and_starting() -> ! {
+  let c = pretend.knows({
+    "GET sys/seal-status": '{"type":"shamir","sealed":true,"t":3,"n":5,"progress":1}',
+    "POST sys/unseal": '{"sealed":false,"t":3,"n":5,"progress":0}',
+    "POST sys/seal": DONE,
+    "GET sys/leader": '{"ha_enabled":true,"is_self":true,"leader_address":"https://vault-1.example.qc.ca:8200"}',
+    "POST sys/step-down": DONE,
+    "GET sys/init": '{"initialized":true}',
+    "POST sys/init": '{"keys":["k1"],"keys_base64":["azE="],"root_token":"hvs.root"}'
+  })
+  let sys = c.sys()
+  assert_eq(sys.seal_status()?.progress, 1)
+  assert(not sys.unseal("key-1")?.sealed)
+  assert_eq(pretend.last(), 'POST sys/unseal {"key":"key-1","reset":false,"migrate":false}')
+  let _ = sys.reset_unseal()
+  pretend.assert_has(pretend.last(), '"reset":true')
+  sys.seal()
+  assert(sys.leader()?.is_self)
+  sys.step_down()
+  assert(sys.is_initialized()?)
+  let keys = sys.initialize(vault.InitRequest(5, 3))
+  assert_eq(keys.root_token, "hvs.root")
+  assert_eq(pretend.last(), 'POST sys/init {"secret_shares":5,"secret_threshold":3}')
+  assert_eq(pretend.last_header("X-Vault-Token"), "")
+}
+
+// ================================================================ mounts
+
+fn test_mounts() -> ! {
+  let mounts = '{"data":{"secret/":{"type":"kv","accessor":"kv_1","options":{"version":"2"},"config":{"default_lease_ttl":0}}}}'
+  let one = '{"data":{"type":"database","description":"shop"}}'
+  let c = pretend.knows({
+    "GET sys/mounts": mounts,
+    "GET sys/mounts/db/shop": one,
+    "POST sys/mounts/db/shop": DONE,
+    "POST sys/mounts/secret": DONE,
+    "DELETE sys/mounts/db/shop": DONE,
+    "GET sys/mounts/db/shop/tune": '{"data":{"default_lease_ttl":3600,"max_lease_ttl":7200}}',
+    "POST sys/mounts/db/shop/tune": DONE,
+    "POST sys/remount": '{"data":{"migration_id":"x"}}',
+    "GET sys/auth": mounts,
+    "POST sys/auth/approle": DONE,
+    "DELETE sys/auth/approle": DONE,
+    "POST sys/auth/approle/tune": DONE
+  })
+  let sys = c.sys()
+  assert_eq((sys.mounts()?["secret/"] ?? vault.Mount()).type, "kv")
+  sys.mount("db/shop", vault.DatabaseEngine, vault.NewMount("", "shop"))
+  pretend.assert_has(pretend.last(), 'POST sys/mounts/db/shop {"type":"database","description":"shop"')
+  sys.mount_kv("secret", "for shops")
+  pretend.assert_has(pretend.last(), '"type":"kv","description":"for shops","options":{"version":"2"}')
+  assert_eq(sys.mount_info("db/shop")?.description, "shop")
+  sys.tune("db/shop", vault.MountTuning(default_lease_ttl: "1h"))
+  assert_eq(pretend.last(), 'POST sys/mounts/db/shop/tune {"default_lease_ttl":"1h"}')
+  assert_eq(sys.tuning("db/shop")?.max_lease_ttl, 7200)
+  sys.move_mount("db/shop", "db/cafe")
+  assert_eq(pretend.last(), 'POST sys/remount {"from":"db/shop","to":"db/cafe"}')
+  sys.unmount("db/shop")
+
+  assert_eq((sys.auths()?["secret/"] ?? vault.Mount()).accessor, "kv_1")
+  sys.enable_auth("approle", vault.AppRoleAuth, vault.NewMount(""))
+  pretend.assert_has(pretend.last(), 'POST sys/auth/approle {"type":"approle"')
+  sys.tune_auth("approle", vault.MountTuning(max_lease_ttl: "8h"))
+  sys.disable_auth("approle")
+}
+
+// ================================================================ policies and the audit log
+
+fn test_policies() -> ! {
+  let c = pretend.knows({
+    "GET sys/policies/acl?list=true": '{"data":{"keys":["default","orders"]}}',
+    "GET sys/policies/acl/orders": '{"data":{"name":"orders","policy":"path x"}}',
+    "POST sys/policies/acl/orders": DONE,
+    "DELETE sys/policies/acl/orders": DONE,
+    "POST sys/policies/egp/hours": DONE,
+    "GET sys/policies/egp/hours": '{"data":{"name":"hours","policy":"main","enforcement_level":"advisory","paths":["*"]}}',
+    "POST sys/capabilities-self": '{"data":{"capabilities":["create","read"],"secret/data/a":["create","read"]}}',
+    "POST sys/capabilities": '{"data":{"capabilities":["deny"]}}'
+  })
+  let sys = c.sys()
+  assert_eq(sys.policies(vault.Acl)?, ["default", "orders"])
+  assert_eq(sys.policy("orders")?.policy, "path x")
+  sys.set_policy("orders", 'path "a" { capabilities = ["read"] }')
+  pretend.assert_has(pretend.last(), 'POST sys/policies/acl/orders {"policy":"path ')
+  sys.set_policy_of(vault.Egp, "hours", vault.NewPolicy("main", "advisory", ["*"]))
+  assert_eq(pretend.last(), 'POST sys/policies/egp/hours {"policy":"main","enforcement_level":"advisory","paths":["*"]}')
+  assert_eq(sys.policy_of(vault.Egp, "hours")?.enforcement_level, "advisory")
+  sys.delete_policy("orders")
+
+  let can = sys.capabilities("secret/data/a")
+  assert_eq(can.len(), 2)
+  assert(can[0] == vault.CanCreate and can[1] == vault.CanRead)
+  let other = sys.capabilities_of_token("hvs.other", "secret/data/a")
+  assert(other[0] == vault.Deny)
+  let odd = pretend.answers(fn(_s) => http.text('{"data":{"capabilities":["fly"]}}'))
+  pretend.assert_has(pretend.failure(odd.sys().capabilities("a")).message, "isn't known: fly")
+}
+
+fn test_audit() -> ! {
+  let c = pretend.knows({
+    "GET sys/audit": '{"data":{"file/":{"type":"file","path":"file/","options":{"file_path":"/var/log/vault.log"}}}}',
+    "POST sys/audit/file": DONE,
+    "DELETE sys/audit/file": DONE,
+    "POST sys/audit-hash/file": '{"data":{"hash":"hmac-sha256:1"}}'
+  })
+  let sys = c.sys()
+  assert_eq((sys.audits()?["file/"] ?? vault.Audit()).type, "file")
+  sys.enable_audit("file", vault.NewAudit(vault.FileAudit, options: {"file_path": "/var/log/vault.log"}))
+  pretend.assert_has(pretend.last(), 'POST sys/audit/file {"type":"file"')
+  assert_eq(sys.audit_hash("file", "hvs.x")?, "hmac-sha256:1")
+  sys.disable_audit("file")
+}
+
+// ================================================================ keys, root, storage
+
+fn test_keys_and_root() -> ! {
+  let attempt = '{"nonce":"n-1","started":true,"progress":1,"required":3,"otp":"ab","encoded_root_token":""}'
+  let c = pretend.knows({
+    "POST sys/rekey/init": '{"nonce":"n-2","started":true,"t":3,"n":5}',
+    "GET sys/rekey/init": '{"nonce":"n-2","started":true}',
+    "POST sys/rekey/update": '{"nonce":"n-2","complete":true,"keys":["new"]}',
+    "DELETE sys/rekey/init": DONE,
+    "POST sys/rotate": DONE,
+    "GET sys/generate-root/attempt": attempt,
+    "POST sys/generate-root/attempt": attempt,
+    "POST sys/generate-root/update": attempt,
+    "DELETE sys/generate-root/attempt": DONE
+  })
+  let sys = c.sys()
+  assert_eq(sys.start_rekey(5, 3)?.nonce, "n-2")
+  assert_eq(pretend.last(), 'POST sys/rekey/init {"secret_shares":5,"secret_threshold":3}')
+  assert(sys.rekey_status()?.started)
+  assert(sys.rekey("k1", "n-2")?.complete)
+  assert_eq(pretend.last(), 'POST sys/rekey/update {"key":"k1","nonce":"n-2"}')
+  sys.stop_rekey()
+  sys.rotate()
+  assert(sys.root_generation()?.started)
+  assert_eq(sys.start_root()?.otp, "ab")
+  assert_eq(pretend.last(), 'POST sys/generate-root/attempt {}')
+  assert_eq(sys.give_root_key("k1", "n-1")?.required, 3)
+  sys.stop_root()
+
+  // "hi" with the code "ab", bit by bit.
+  let encoded = base64.encode(Bytes.from_list([104 ^ 97, 105 ^ 98]) ?? "".to_bytes())
+  assert_eq(sys.decode_root(encoded, "ab")?, "hi")
+  for wrong in ["a", "abc", ""] {
+    pretend.assert_has(pretend.failure(sys.decode_root(encoded, wrong)).message, "isn't the one of this token")
+  }
+  pretend.assert_has(pretend.failure(sys.decode_root("%%", "ab")).message, "isn't the one")
+}
+
+fn test_storage_limits_and_more() -> ! {
+  let c = pretend.knows({
+    "GET sys/storage/raft/configuration": '{"data":{"config":{"servers":[{"node_id":"v1","leader":true,"voter":true}]}}}',
+    "POST sys/storage/raft/remove-peer": DONE,
+    "POST sys/storage/raft/snapshot": DONE,
+    "GET sys/quotas/rate-limit/shop": '{"data":{"rate":100.5,"interval":1}}',
+    "POST sys/quotas/rate-limit/shop": DONE,
+    "DELETE sys/quotas/rate-limit/shop": DONE,
+    "GET sys/quotas/rate-limit?list=true": '{"data":{"keys":["shop"]}}',
+    "GET sys/namespaces?list=true": '{"data":{"keys":["montreal/"]}}',
+    "POST sys/namespaces/montreal": '{"data":{"id":"ns1","path":"montreal/"}}',
+    "DELETE sys/namespaces/montreal": DONE,
+    "GET sys/plugins/catalog": '{"data":{"detailed":[{"name":"approle","type":"auth","builtin":true},{"name":"kv","type":"secret"}]}}',
+    "POST sys/plugins/reload/backend": DONE,
+    "GET sys/internal/counters/tokens": '{"data":{"n":7}}',
+    "GET sys/metrics": "vault_up 1",
+    "GET sys/host-info": '{"data":{"n":8}}',
+    "POST sys/tools/random/platform/4": '{"data":{"random_bytes":"YWJjZA=="}}',
+    "POST sys/tools/random/all/4": '{"data":{"random_bytes":"%"}}',
+    "POST sys/tools/hash": '{"data":{"sum":"ff"}}'
+  })
+  let sys = c.sys()
+  assert(sys.raft_peers()?[0].leader)
+  sys.remove_raft_peer("v2")
+  assert_eq(pretend.last(), 'POST sys/storage/raft/remove-peer {"server_id":"v2"}')
+  sys.restore_snapshot("snapshot".to_bytes())
+  assert_eq(pretend.last(), "POST sys/storage/raft/snapshot snapshot")
+  sys.set_rate_limit("shop", vault.RateLimit(100.5, path: "secret"))
+  pretend.assert_has(pretend.last(), '"rate":100.5')
+  assert_eq(sys.rate_limit("shop")?.rate, 100.5)
+  assert_eq(sys.rate_limits()?, ["shop"])
+  sys.delete_rate_limit("shop")
+  assert_eq(sys.namespaces()?, ["montreal/"])
+  assert_eq(sys.create_namespace("montreal", {"team": "orders"})?.id, "ns1")
+  sys.delete_namespace("montreal/")
+  assert_eq(sys.plugins("")?.len(), 2)
+  assert_eq(sys.plugins("auth")?[0].name, "approle")
+  sys.reload_plugin("kv")
+  let n: Map[String, Int] = sys.counters("tokens")
+  assert_eq(n["n"] ?? 0, 7)
+  assert_eq(sys.metrics()?, "vault_up 1")
+  let host: Map[String, Int] = sys.read("host-info")
+  assert_eq(host["n"] ?? 0, 8)
+  assert_eq(sys.random(4, "")?.len(), 4)
+  pretend.assert_has(pretend.failure(sys.random(4, "all")).message, "isn't base64")
+  assert_eq(sys.hash("a".to_bytes(), vault.Sha256)?, "ff")
+}
+
+// ================================================================ tokens
+
+fn test_tokens() -> ! {
+  let made = pretend.auth("hvs.child", 3600, true)
+  let info = '{"data":{"accessor":"acc","display_name":"token","policies":["default"],"ttl":50,"meta":null,"expire_time":null}}'
+  let c = pretend.knows({
+    "POST auth/token/create": made,
+    "POST auth/token/create-orphan": made,
+    "POST auth/token/create/shop": made,
+    "GET auth/token/lookup-self": info,
+    "POST auth/token/lookup": info,
+    "POST auth/token/renew": made,
+    "POST auth/token/revoke": DONE,
+    "POST auth/token/revoke-orphan": DONE,
+    "POST auth/token/lookup-accessor": info,
+    "POST auth/token/revoke-accessor": DONE,
+    "GET auth/token/accessors?list=true": '{"data":{"keys":["acc"]}}',
+    "POST auth/token/tidy": DONE,
+    "GET auth/token/roles/shop": '{"data":{"orphan":true}}',
+    "POST auth/token/roles/shop": DONE,
+    "DELETE auth/token/roles/shop": DONE,
+    "GET auth/token/roles?list=true": '{"data":{"keys":["shop"]}}'
+  })
+  let t = c.tokens()
+  assert_eq(t.create(vault.NewToken(policies: ["orders"], ttl: "1h"))?.token, "hvs.child")
+  assert_eq(pretend.last(), 'POST auth/token/create {"policies":["orders"],"ttl":"1h"}')
+  assert_eq(t.create_orphan(vault.NewToken())?.seconds, 3600)
+  assert_eq(t.create_with_role("shop", vault.NewToken())?.accessor, "acc-hvs.child")
+  assert_eq(t.myself()?.ttl, 50)
+  assert_eq(t.look_up("hvs.child")?.accessor, "acc")
+  assert(t.renew("hvs.child", 60)?.renewable)
+  assert_eq(pretend.last(), 'POST auth/token/renew {"token":"hvs.child","increment":60}')
+  t.revoke("hvs.child")
+  t.revoke_alone("hvs.child")
+  assert_eq(t.look_up_accessor("acc")?.display_name, "token")
+  t.revoke_accessor("acc")
+  assert_eq(pretend.last(), 'POST auth/token/revoke-accessor {"accessor":"acc"}')
+  assert_eq(t.accessors()?, ["acc"])
+  t.tidy()
+  t.set_role("shop", vault.TokenRole(orphan: true))
+  assert_eq(pretend.last(), 'POST auth/token/roles/shop {"orphan":true}')
+  assert(t.role("shop")?.orphan ?? false)
+  assert_eq(t.roles()?, ["shop"])
+  t.delete_role("shop")
+
+  let odd = pretend.answers(fn(_s) => http.text(pretend.EMPTY))
+  pretend.assert_has(pretend.failure(odd.tokens().create(vault.NewToken())).message, "no token in it")
+}
+
+// ================================================================ wrapped answers
+
+let WRAPPED = '{"wrap_info":{"token":"hvs.wrap","accessor":"wa","ttl":120,"creation_time":"2026-12-01T10:00:00Z","creation_path":"auth/token/create","wrapped_accessor":"ta"}}'
+
+fn test_wrapping() -> ! {
+  let c = pretend.knows({
+    "POST auth/token/create": WRAPPED,
+    "POST sys/wrapping/wrap": WRAPPED,
+    "POST sys/wrapping/lookup": '{"data":{"creation_path":"auth/token/create","creation_ttl":120,"creation_time":"x"}}',
+    "POST sys/wrapping/unwrap": pretend.auth("hvs.child", 3600, true),
+    "POST sys/wrapping/rewrap": WRAPPED
+  })
+  let w = c.tokens().create_wrapped(vault.NewToken(), 120)
+  assert_eq(w.token, "hvs.wrap")
+  assert_eq(w.path, "auth/token/create")
+  assert_eq(w.token_accessor, "ta")
+  assert_eq(pretend.last_header("X-Vault-Wrap-TTL"), "120")
+  assert_eq(c.wrap({"user": "cafe"}, 60)?.seconds, 120)
+  assert_eq(pretend.last(), 'POST sys/wrapping/wrap {"user":"cafe"}')
+
+  assert_eq(c.look_at_wrapped("hvs.wrap")?.path, "auth/token/create")
+  assert_eq(pretend.last_header("X-Vault-Token"), "")
+  let a = c.unwrap("hvs.wrap", "auth/token/create")
+  assert_eq((a.auth ?? vault.Auth("")).token, "hvs.child")
+  assert_eq(pretend.last(), "POST sys/wrapping/unwrap")
+  assert_eq(pretend.last_header("X-Vault-Token"), "hvs.wrap")
+  let _ = c.unwrap_unchecked("hvs.wrap")
+  assert_eq(c.rewrap("hvs.wrap")?.token, "hvs.wrap")
+
+  assert_eq(pretend.kind_of(pretend.failure(c.wrap({"a": "b"}, 0))), "Invalid")
+  assert_eq(pretend.kind_of(pretend.failure(c.unwrap("hvs.wrap", ""))), "Invalid")
+
+  // A server that forgets to wrap: the secret isn't given as if it were.
+  let plain = pretend.answers(fn(_s) => http.text(pretend.auth("hvs.open", 60, true)))
+  let e = pretend.failure(plain.tokens().create_wrapped(vault.NewToken(), 60))
+  pretend.assert_has(e.message, "without being wrapped")
+  pretend.assert_lacks(e.message, "hvs.open")
+  pretend.assert_has(pretend.failure(plain.rewrap("hvs.wrap")).message, "didn't come")
+}
+
+// ================================================================ running the ways to sign in
+
+fn test_running_app_role() -> ! {
+  let c = pretend.answers(fn(s) => app_role(s))
+  let a = c.auth(vault.AppRoleAuth, "approle")
+  a.set_role("orders", vault.AppRoleRole(token_policies: ["orders"], secret_id_num_uses: 1))
+  assert_eq(pretend.last(), 'POST auth/approle/role/orders {"token_policies":["orders"],"secret_id_num_uses":1}')
+  let r: vault.AppRoleRole = a.role("orders")
+  assert_eq(r.secret_id_num_uses ?? 0, 1)
+  assert_eq(a.roles()?, ["k"])
+  assert_eq(a.role_id("orders")?, "role-7")
+  assert_eq(pretend.last(), "GET auth/approle/role/orders/role-id")
+  a.set_role_id("orders", "own")
+  assert_eq(pretend.last(), 'POST auth/approle/role/orders/role-id {"role_id":"own"}')
+  assert_eq(a.secret_id("orders", vault.SecretIdRequest(ttl: "10m"))?.secret_id, "s-1")
+  assert_eq(pretend.last(), 'POST auth/approle/role/orders/secret-id {"ttl":"10m"}')
+  assert_eq(a.set_secret_id("orders", "mine", vault.SecretIdRequest())?.secret_id_accessor, "sa-1")
+  assert_eq(pretend.last(), 'POST auth/approle/role/orders/custom-secret-id {"secret_id":"mine"}')
+  assert_eq(a.secret_ids("orders")?, ["k"])
+  let known: vault.SecretId = a.look_up_secret_id("orders", "s-1")
+  assert_eq(known.secret_id_accessor, "sa-1")
+  assert_eq(pretend.last(), 'POST auth/approle/role/orders/secret-id/lookup {"secret_id":"s-1"}')
+  a.destroy_secret_id("orders", "s-1")
+  a.destroy_secret_id_accessor("orders", "sa-1")
+  assert_eq(pretend.last(), 'POST auth/approle/role/orders/secret-id-accessor/destroy {"secret_id_accessor":"sa-1"}')
+  let _ = a.tidy_secret_ids()
+  assert_eq(pretend.last(), "POST auth/approle/tidy/secret-id")
+  a.delete_role("orders")
+
+  let w = pretend.answers(fn(_s) => http.text(WRAPPED))
+  assert_eq(w.auth(vault.AppRoleAuth, "approle").secret_id_wrapped("orders", vault.SecretIdRequest(), 60)?.token, "hvs.wrap")
+}
+
+fn app_role(s: http.Sent) -> http.Response! {
+  if s.url.contains("list=") {
+    return http.text('{"data":{"keys":["k"]}}')
+  }
+  http.text('{"data":{"role_id":"role-7","secret_id":"s-1","secret_id_accessor":"sa-1","secret_id_num_uses":1}}')
+}
+
+fn test_running_the_others() -> ! {
+  let c = pretend.answers(fn(s) => s.url.contains("list=") ? http.text('{"data":{"keys":["k"]}}') : http.text('{"data":{"url":"x"}}'))
+  let ldap = c.auth(vault.LdapAuth, "ldap")
+  ldap.set_config({"url": "ldaps://ldap.example.qc.ca"})
+  assert_eq(pretend.last(), 'POST auth/ldap/config {"url":"ldaps://ldap.example.qc.ca"}')
+  let config: Map[String, String] = ldap.config()
+  assert_eq(config["url"] ?? "", "x")
+  ldap.set_group("staff", {"policies": "orders"})
+  assert_eq(ldap.groups()?, ["k"])
+  ldap.delete_group("staff")
+  assert_eq(pretend.last(), "DELETE auth/ldap/groups/staff")
+
+  let users = c.auth(vault.UserpassAuth, "userpass")
+  users.create_user("marie", "pw", vault.TokenRules(token_policies: ["orders"]))
+  assert_eq(pretend.last(), 'POST auth/userpass/users/marie {"password":"pw","token_policies":["orders"]}')
+  users.set_password("marie", "new")
+  assert_eq(pretend.last(), 'POST auth/userpass/users/marie/password {"password":"new"}')
+  users.set_user("marie", {"policies": "a"})
+  let u: Map[String, String] = users.user("marie")
+  assert_eq(u["url"] ?? "", "x")
+  assert_eq(users.users()?, ["k"])
+  users.delete_user("marie")
+
+  // Certificates have their roles at another place.
+  let cert = c.auth(vault.CertAuth, "cert")
+  cert.delete_role("shop")
+  assert_eq(pretend.last(), "DELETE auth/cert/certs/shop")
+}
