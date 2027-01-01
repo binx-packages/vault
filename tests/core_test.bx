@@ -259,3 +259,14 @@ fn test_no_answer() {
   assert_eq(e.message, "vault: a/b: no answer to use: could not connect to vault: [hidden]")
   assert(not problems.no_answer("a/b", Unavailable("it took too long"), []).fields.has("not_done"))
 }
+
+// An address with an accent where its beginning is looked at: refused or read, and the
+// program goes on.
+fn test_addresses_with_accents() {
+  for address in ["http://épicerie.example:8200", "https:/é", "é", "漢漢漢", "https://é.example"] {
+    let _ = vault.client(address, vault.no_token(), vault.Settings()) catch e {
+      assert(e.message.starts_with("vault: "), e.message)
+      continue
+    }
+  }
+}

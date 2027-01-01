@@ -63,8 +63,9 @@ fn origin_of(address: String) -> String! {
 }
 
 private fn scheme_of(address: String) -> String {
-  let start = address.slice(0, address.len() < 8 ? address.len() : 8).lower()
-  if start == "https://" {
+  // (By the whole of it: its first eight bytes may end in the middle of a letter.)
+  let start = address.lower()
+  if start.starts_with("https://") {
     return "https://"
   }
   start.starts_with("http://") ? "http://" : ""
