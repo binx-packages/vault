@@ -2,6 +2,7 @@
 
 import base64
 import http
+import shared
 import tests.pretend
 import vault
 
@@ -77,6 +78,7 @@ fn test_mounts() -> ! {
     "GET sys/mounts/db/shop/tune": '{"data":{"default_lease_ttl":3600,"max_lease_ttl":7200}}',
     "POST sys/mounts/db/shop/tune": DONE,
     "POST sys/remount": '{"data":{"migration_id":"x"}}',
+    "GET sys/remount/status/x": '{"data":{"migration_id":"x","migration_info":{"source_mount":"db/shop","status":"success"}}}',
     "GET sys/auth": mounts,
     "POST sys/auth/approle": DONE,
     "DELETE sys/auth/approle": DONE,
@@ -93,7 +95,9 @@ fn test_mounts() -> ! {
   assert_eq(pretend.last(), 'POST sys/mounts/db/shop/tune {"default_lease_ttl":"1h"}')
   assert_eq(sys.tuning("db/shop")?.max_lease_ttl, 7200)
   sys.move_mount("db/shop", "db/cafe")
-  assert_eq(pretend.last(), 'POST sys/remount {"from":"db/shop","to":"db/cafe"}')
+  let asked = pretend.lines()
+  assert_eq(asked[asked.len() - 2], 'POST sys/remount {"from":"db/shop","to":"db/cafe"}')
+  assert_eq(asked[asked.len() - 1], "GET sys/remount/status/x")
   sys.unmount("db/shop")
 
   assert_eq((sys.auths()?["secret/"] ?? vault.Mount()).accessor, "kv_1")
@@ -101,6 +105,36 @@ fn test_mounts() -> ! {
   pretend.assert_has(pretend.last(), 'POST sys/auth/approle {"type":"approle"')
   sys.tune_auth("approle", vault.MountTuning(max_lease_ttl: "8h"))
   sys.disable_auth("approle")
+}
+
+// Vault answered before the mount was there, and the next call didn't find it.
+fn test_moving_a_mount_waits() -> ! {
+  let asked = shared.number(0)
+  let c = pretend.answers(fn(s) => moving(s, asked.add(1) < 4 ? "in-progress" : "success"))
+  c.sys().move_mount("a", "b")
+  assert_eq(pretend.lines().filter(fn(l) => l.starts_with("GET sys/remount/status/")).len(), 3)
+
+  let stuck = pretend.answers(fn(s) => moving(s, "in-progress"))
+  let late = pretend.stopped(stuck.sys().move_mount_within("a", "b", 60))
+  assert_eq(pretend.kind_of(late), "Unavailable")
+  pretend.assert_has(late.message, "a isn't at b after 60 ms")
+
+  let broken = pretend.answers(fn(s) => moving(s, "failure"))
+  pretend.assert_has(pretend.stopped(broken.sys().move_mount("a", "b")).message, "a couldn't be moved to b")
+
+  // An older Vault has done it when it answers; and an id from a server is only a name.
+  let old = pretend.knows({"POST sys/remount": DONE})
+  old.sys().move_mount("a", "b")
+  let odd = pretend.knows({"POST sys/remount": '{"data":{"migration_id":"../../seal"}}'})
+  let _ = pretend.stopped(odd.sys().move_mount("a", "b"))
+  assert(pretend.last().starts_with("POST sys/remount"), pretend.last())
+}
+
+private fn moving(s: http.Sent, status: String) -> http.Response! {
+  if s.method == "POST" {
+    return http.text('{"data":{"migration_id":"m-1"}}')
+  }
+  http.text('{"data":{"migration_info":{"status":"' + status + '"}}}')
 }
 
 // ================================================================ policies and the audit log
@@ -170,6 +204,8 @@ fn test_keys_and_root() -> ! {
   let sys = c.sys()
   assert_eq(sys.start_rekey(5, 3)?.nonce, "n-2")
   assert_eq(pretend.last(), 'POST sys/rekey/init {"secret_shares":5,"secret_threshold":3}')
+  // (Vault 2 answers 403 without one.)
+  assert_eq(pretend.last_header("X-Vault-Token"), pretend.TOKEN)
   assert(sys.rekey_status()?.started)
   assert(sys.rekey("k1", "n-2")?.complete)
   assert_eq(pretend.last(), 'POST sys/rekey/update {"key":"k1","nonce":"n-2"}')
@@ -184,6 +220,8 @@ fn test_keys_and_root() -> ! {
   // "hi" with the code "ab", bit by bit.
   let encoded = base64.encode(Bytes.from_list([104 ^ 97, 105 ^ 98]) ?? "".to_bytes())
   assert_eq(sys.decode_root(encoded, "ab")?, "hi")
+  // Vault leaves out the "=" at the end.
+  assert_eq(sys.decode_root(encoded.replace("=", ""), "ab")?, "hi")
   for wrong in ["a", "abc", ""] {
     pretend.assert_has(pretend.failure(sys.decode_root(encoded, wrong)).message, "isn't the one of this token")
   }

@@ -167,6 +167,19 @@ type Request {
     answer.read_data(self.raw()?.body)
   }
 
+  /*
+    Settings as the type that wrote them. Vault takes "30m" and gives 1800: when the type
+    has a text there, it's "1800", which Vault takes as well.
+  */
+  fn read_settings[T](self) -> T! {
+    let body = self.raw()?.body
+    let as_it_is: T! = answer.read_data(body)
+    match as_it_is {
+      ok(v) -> v
+      err(e) -> answer.read_data(times_as_text(body)?)
+    }
+  }
+
   // The whole answer as a type, for the paths that have nothing around it (sys/health).
   fn read_whole[T](self) -> T! {
     answer.read_whole(self.raw()?.body)
@@ -419,6 +432,22 @@ private fn collect(tree: jsonvalue.Value, found: List[String]) -> List[String] {
 // JSON without the names whose value is null, however deep.
 private fn without_nulls(text: String) -> String! {
   bare(jsonvalue.parse(text)?).encode()
+}
+
+private fn times_as_text(body: String) -> String! {
+  let all = jsonvalue.parse(body)?
+  var data = all.get("data") ?? jsonvalue.empty_object()
+  for name in data.keys() {
+    if not (name.contains("ttl") or name.contains("period") or name.contains("duration")) {
+      continue
+    }
+    let value = data.get(name) ?? all
+    match value.as_int() {
+      some(n) -> data = data.with(name, jsonvalue.string("{n}"))
+      none -> {}
+    }
+  }
+  all.with("data", data).encode()
 }
 
 private fn bare(v: jsonvalue.Value) -> jsonvalue.Value {

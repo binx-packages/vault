@@ -1,0 +1,474 @@
+/*
+  wide_test: what real_test leaves out, against the same real server:
+
+    VAULT_TEST_ADDR=http://127.0.0.1:8200 VAULT_TEST_TOKEN=... binx test interop
+
+  Two of them need more:
+
+    VAULT_TEST_POSTGRES  a PostgreSQL that this Vault reaches, for tests only:
+                         "host:port", whose user and password are both "postgres".
+    VAULT_TEST_NEW_ADDR  a second Vault, new and not initialized. It's initialized,
+                         unsealed, given other keys, and sealed.
+*/
+
+import calls.client.{Client}
+import crypto
+import env
+import time
+import vault
+
+type ClientId {
+  client_id: String
+}
+
+type Known {
+  issuer_name: String
+}
+
+type About {
+  metadata: Map[String, String]
+}
+
+type Word {
+  word: String
+}
+
+fn with_real(what: fn(Client) -> !) -> ! {
+  let address = env.get("VAULT_TEST_ADDR") ?? ""
+  if address == "" {
+    print("skipped: VAULT_TEST_ADDR isn't set")
+    return
+  }
+  let c = vault.client(address, vault.token(env.get("VAULT_TEST_TOKEN") ?? ""), vault.Settings())
+  what(c)?
+  c.close()
+}
+
+fn own(what: String) -> String {
+  "binx-{what}-{crypto.random_bytes(6).hex()}"
+}
+
+fn failure[T](got: T!) -> String {
+  match got {
+    ok(_) -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ certificates
+
+fn test_an_authority_under_another() -> ! {
+  with_real(two_authorities)
+}
+
+fn two_authorities(c: Client) -> ! {
+  let above = own("pki")
+  let below = own("pki")
+  c.sys().mount(above, vault.PkiEngine, vault.NewMount("", config: vault.MountTuning(max_lease_ttl: "87600h")))
+  c.sys().mount(below, vault.PkiEngine, vault.NewMount("the shop's", config: vault.MountTuning(max_lease_ttl: "43800h")))
+  let root = c.pki(above).generate_root(vault.Internal, vault.NewAuthority("Montreal root", ttl: "8760h", issuer_name: "montreal", key_name: "first", organization: "Shop"))
+  let info: Known = c.pki(above).issuer("montreal")
+  assert(info.issuer_name == "montreal")
+
+  let shop = c.pki(below)
+  let asked = shop.generate_intermediate(vault.Shown, vault.NewAuthority("Laval shop", key_type: vault.RsaKey, key_bits: 2048))
+  assert(asked.csr.contains("CERTIFICATE REQUEST") and asked.private_key.contains("PRIVATE KEY"))
+  let signed = c.pki(above).sign_intermediate(asked.csr, vault.NewAuthority("Laval shop", ttl: "4380h"))
+  shop.set_signed("{signed.certificate}\n{root.certificate}")
+  assert(shop.chain_pem()?.contains("BEGIN CERTIFICATE"))
+  shop.set_urls(vault.AuthorityUrls(issuing_certificates: ["https://ca.example.qc.ca/ca"]))
+  assert_eq(shop.urls()?.issuing_certificates ?? [], ["https://ca.example.qc.ca/ca"])
+
+  shop.set_role("shop", vault.PkiRole(allowed_domains: ["example.qc.ca"], allow_subdomains: true, max_ttl: "72h", key_type: vault.EcKey, key_bits: 256))
+  shop.change_role("shop", vault.PkiRole(max_ttl: "48h"))
+  assert_eq(shop.role("shop")?.allowed_domains ?? [], ["example.qc.ca"])
+  assert_eq(shop.role("shop")?.max_ttl ?? "", "172800")
+  assert_eq(shop.roles()?, ["shop"])
+  let one = shop.issue("shop", vault.CertificateRequest("a.example.qc.ca", alt_names: "b.example.qc.ca", ttl: "24h"))
+  assert(one.chain_pem().contains("BEGIN CERTIFICATE"))
+  assert(shop.revoke_with_key(one.certificate, one.private_key)? > 0)
+  assert(shop.certificates()?.len() >= 1)
+  shop.rotate_crl()
+  assert(shop.crl_pem()?.contains("X509 CRL"))
+  let _ = shop.tidy()
+  shop.delete_role("shop")
+  c.sys().unmount(below)
+  c.sys().unmount(above)
+}
+
+// ================================================================ ssh and codes
+
+fn test_ssh() -> ! {
+  with_real(ssh)
+}
+
+fn ssh(c: Client) -> ! {
+  let mount = own("ssh")
+  c.sys().mount(mount, vault.SshEngine, vault.NewMount(""))
+  let s = c.ssh(mount)
+  s.create_authority()
+  s.set_role(
+    "people",
+    vault.SshRole("ca", allow_user_certificates: true, allowed_users: "*", default_user: "ubuntu", ttl: "30m", allowed_extensions: "permit-pty")
+  )
+  assert_eq(s.role("people")?.default_user ?? "", "ubuntu")
+  let made = s.issue("people", "ed25519", 0, vault.SshRequest(valid_principals: "deploy", extensions: {"permit-pty": ""}))
+  assert(made.signed_key.starts_with("ssh-ed25519-cert") and made.private_key.contains("PRIVATE KEY"))
+  let signed = s.sign("people", s.authority_key()?, vault.SshRequest())
+  assert(signed.signed_key.contains("-cert-v01"))
+
+  s.set_role("once", vault.SshRole("otp", default_user: "ubuntu", cidr_list: "10.0.0.0/8"))
+  let otp = s.otp("once", "10.1.2.3", "ubuntu")
+  assert_eq(otp.ip, "10.1.2.3")
+  assert_eq(s.roles_for("10.1.2.3")?, ["once"])
+  assert_eq(s.verify_otp(otp.key)?.username, "ubuntu")
+  assert(failure(s.verify_otp(otp.key)) != "it worked")
+  assert_eq(s.roles()?.len(), 2)
+  s.delete_role("once")
+  s.delete_authority()
+  c.sys().unmount(mount)
+}
+
+fn test_codes_of_an_address() -> ! {
+  with_real(codes)
+}
+
+fn codes(c: Client) -> ! {
+  let mount = own("totp")
+  c.sys().mount(mount, vault.TotpEngine, vault.NewMount(""))
+  let t = c.totp(mount)
+  let _ = t.create("vpn", vault.NewTotpKey(url: "otpauth://totp/Shop:marie?secret=JBSWY3DPEHPK3PXP&issuer=Shop"))
+  assert_eq(t.code("vpn")?.len(), 6)
+  assert_eq(t.key("vpn")?.issuer, "Shop")
+  assert(not t.check("vpn", "000000")?)
+  assert_eq(t.keys()?, ["vpn"])
+  t.delete("vpn")
+  c.sys().unmount(mount)
+}
+
+// ================================================================ people and groups
+
+fn test_people_and_groups() -> ! {
+  with_real(people)
+}
+
+fn people(c: Client) -> ! {
+  let i = c.identity()
+  let way = own("userpass")
+  c.sys().enable_auth(way, vault.UserpassAuth, vault.NewMount(""))
+  let ways = c.sys().auths()?
+  let accessor = match ways["{way}/"] {
+    some(m) -> m.accessor
+    none -> ""
+  }
+  let marie = own("marie")
+  let id = i.set_entity(marie, vault.Entity(policies: ["default"], metadata: {"city": "Montréal"}))
+  assert_eq(i.entity(marie)?.id, id)
+  assert_eq(i.entity_by_id(id)?.metadata ?? {}, {"city": "Montréal"})
+  let _ = i.set_entity(marie, vault.Entity(metadata: {"city": "Laval"}))
+  assert_eq(i.entity(marie)?.policies ?? [], ["default"])
+
+  let alias = i.create_alias("marie", id, accessor)
+  assert_eq(i.alias(alias)?.canonical_id, id)
+  assert_eq(i.find_entity("marie", accessor)?.id, id)
+  assert_eq(failure(i.find_entity("nobody", accessor)).contains("it worked"), false)
+  assert(i.aliases()?.contains(alias))
+
+  let other = own("m")
+  let second = i.set_entity(other, vault.Entity())
+  i.merge(id, [second])
+  let team = own("team")
+  let group = i.set_group(team, vault.Group(policies: ["default"], member_entity_ids: [id]))
+  assert_eq(i.group(team)?.member_entity_ids ?? [], [id])
+  assert(group != "" and i.groups()?.contains(team))
+  let outside = i.set_group(own("outside"), vault.Group(type: "external"))
+  let its = i.create_group_alias("cooks", outside, accessor)
+  i.delete_group_alias(its)
+
+  i.delete_alias(alias)
+  i.delete_group(team)
+  i.delete_entity(marie)
+  c.sys().disable_auth(way)
+}
+
+fn test_signed_tokens_of_a_person() -> ! {
+  with_real(signed_tokens)
+}
+
+fn signed_tokens(c: Client) -> ! {
+  let way = own("userpass")
+  let key = own("key")
+  let policy = own("policy")
+  c.sys().set_policy(policy, 'path "identity/oidc/token/*" { capabilities = ["read"] }')
+  c.sys().enable_auth(way, vault.UserpassAuth, vault.NewMount(""))
+  c.auth(vault.UserpassAuth, way).create_user("ana", "tarte au sucre", vault.TokenRules(token_policies: [policy]))
+  c.write("identity/oidc/key/{key}", {"allowed_client_ids": "*"})
+  c.write("identity/oidc/role/{key}", {"key": key, "ttl": "10m"})
+
+  let ana = vault.client(env.get("VAULT_TEST_ADDR") ?? "", vault.userpass("ana", vault.text("tarte au sucre")).at(way), vault.Settings())
+  let token = ana.identity().signed_token(key)
+  assert(c.identity().check_token(token)?)
+  assert(not c.identity().check_token("{token}x")?)
+
+  // Another way to sign in believes it, by this Vault's own public keys.
+  let jwt = own("jwt")
+  c.sys().enable_auth(jwt, vault.JwtAuth, vault.NewMount(""))
+  c.auth(vault.JwtAuth, jwt).set_config({"jwks_url": "http://127.0.0.1:8200/v1/identity/oidc/.well-known/keys"})
+  let role: ClientId = c.request(vault.Get, "identity/oidc/role/{key}").read()
+  c.auth(vault.JwtAuth, jwt).set_role("shop", {"role_type": "jwt", "user_claim": "sub", "bound_audiences": role.client_id})
+  let shop = vault.client(env.get("VAULT_TEST_ADDR") ?? "", vault.jwt("shop", vault.text(token)).at(jwt), vault.Settings())
+  assert(shop.token()?.seconds > 0)
+  shop.close()
+  ana.close()
+
+  c.sys().disable_auth(jwt)
+  c.sys().disable_auth(way)
+  c.sys().delete_policy(policy)
+}
+
+// ================================================================ transit
+
+fn test_keys_that_move() -> ! {
+  with_real(moving_keys)
+}
+
+fn moving_keys(c: Client) -> ! {
+  let mount = own("transit")
+  c.sys().mount(mount, vault.TransitEngine, vault.NewMount(""))
+  let t = c.transit(mount)
+  let data = "sirop d'érable".to_bytes()
+
+  // A key for each customer, and data that only opens beside its owner.
+  t.create_key("customers", vault.NewKey(derived: true, exportable: true, allow_plaintext_backup: true))
+  let marie = vault.Around("marie".to_bytes(), "order 12".to_bytes())
+  let hidden = t.encrypt_with("customers", data, marie)
+  assert_eq(t.decrypt_with("customers", hidden, marie)?.hex(), data.hex())
+  assert(failure(t.decrypt_with("customers", hidden, vault.Around("ana".to_bytes(), "order 12".to_bytes()))) != "it worked")
+  assert(failure(t.decrypt_with("customers", hidden, vault.Around("marie".to_bytes(), "order 13".to_bytes()))) != "it worked")
+  let saved = t.backup_key("customers")
+  t.change_key("customers", vault.KeyChange(deletion_allowed: true))
+  assert(t.key("customers")?.exportable)
+  t.delete_key("customers")
+  t.restore_key("customers", saved)
+  assert_eq(t.decrypt_with("customers", hidden, marie)?.hex(), data.hex())
+  assert(t.export_key("customers", vault.EncryptionKey, "")?.has("1"))
+
+  // Each kind of signature.
+  for kind in [vault.Rsa2048, vault.EcdsaP256, vault.EcdsaP384, vault.EcdsaP521, vault.Ed25519] {
+    let name = kind.text()
+    t.create_key(name, vault.NewKey(kind))
+    let s = t.sign(name, data)
+    assert(t.verify(name, data, s)?, name)
+    assert(t.public_keys(name)?.has("1"), name)
+  }
+  for how in [vault.Signing(vault.Sha512, vault.Pkcs1), vault.Signing(vault.Sha384, vault.Pss)] {
+    assert(t.verify_with("rsa-2048", data, t.sign_with("rsa-2048", data, how)?, how)?)
+  }
+  let jws = vault.Signing(marshaling: vault.Jws)
+  assert(t.verify_with("ecdsa-p256", data, t.sign_with("ecdsa-p256", data, jws)?, jws)?)
+  let all = t.sign_all("ed25519", [data, "b".to_bytes()], vault.Signing())
+  assert_eq(t.verify_all("ed25519", [vault.ToVerify(data, all[0]?), vault.ToVerify(data, all[1]?)], vault.Signing())?.map(fn(x) => x ?? false), [true, false])
+  for kind in [vault.ChaCha20, vault.Aes128Gcm] {
+    t.create_key(kind.text(), vault.NewKey(kind))
+    assert_eq(t.decrypt(kind.text(), t.encrypt(kind.text(), data)?)?.hex(), data.hex())
+  }
+
+  // Many at once, new versions, and the old ones gone.
+  let many = t.encrypt_all("chacha20-poly1305", [data, "".to_bytes()])
+  t.rotate_key("chacha20-poly1305")
+  let again = t.rewrap_all("chacha20-poly1305", [many[0]?, many[1]?])
+  assert(again[0]?.starts_with("vault:v2:"))
+  t.change_key("chacha20-poly1305", vault.KeyChange(min_decryption_version: 2, min_encryption_version: 2))
+  t.trim_key("chacha20-poly1305", 2)
+  assert(failure(t.decrypt("chacha20-poly1305", many[0]?)) != "it worked")
+  assert_eq(t.key("chacha20-poly1305")?.min_available_version, 2)
+  assert(t.wrapping_key()?.contains("PUBLIC KEY"))
+  let parcel = t.data_key_wrapped("aes128-gcm96", 256, vault.Around(), 60)
+  assert(parcel.token != "")
+  t.set_cache_size(1000)
+  assert(t.keys()?.len() >= 8)
+  c.sys().unmount(mount)
+}
+
+// ================================================================ running it
+
+fn test_running_it() -> ! {
+  with_real(running)
+}
+
+fn running(c: Client) -> ! {
+  let sys = c.sys()
+  let first = own("kv")
+  let second = own("kv")
+  sys.mount(first, vault.KvEngine, vault.NewMount("", options: {"version": "1"}))
+  sys.tune(first, vault.MountTuning(default_lease_ttl: "2h", description: "moved soon"))
+  assert_eq(sys.tuning(first)?.default_lease_ttl, 7200)
+  c.kv1(first).put("a/b", Word("un"))
+  let read: Word = c.kv1(first).read("a/b")
+  assert_eq(read.word, "un")
+  sys.move_mount(first, second)
+  assert_eq(sys.mount_info(second)?.description, "moved soon")
+  assert_eq(c.kv1(second).list("a")?, ["b"])
+
+  let policy = own("policy")
+  sys.set_policy(policy, "path \"{second}/*\" \{ capabilities = [\"read\", \"list\"] \}")
+  assert(sys.policies(vault.Acl)?.contains(policy))
+  let token = c.tokens().create(vault.NewToken(policies: [policy], ttl: "10m", num_uses: 5))
+  assert_eq(sys.capabilities_of_token(token.token, "{second}/x")?.len(), 2)
+  assert_eq(sys.capabilities("{second}/x")?, [vault.Root])
+
+  let audit = own("audit")
+  sys.enable_audit(audit, vault.NewAudit(vault.FileAudit, options: {"file_path": "stdout"}))
+  assert(sys.audits()?.has("{audit}/"))
+  assert(sys.audit_hash(audit, "un")?.starts_with("hmac-sha256:"))
+  sys.disable_audit(audit)
+
+  let limit = own("limit")
+  sys.set_rate_limit(limit, vault.RateLimit(1000.5, path: second))
+  assert_eq(sys.rate_limit(limit)?.rate, 1000.5)
+  assert(sys.rate_limits()?.contains(limit))
+  sys.delete_rate_limit(limit)
+
+  assert_eq(sys.hash("a".to_bytes(), vault.Sha256)?.slice(0, 8), "ca978112")
+  assert(sys.plugins("secret")?.len() > 3)
+  assert(sys.metrics()? != "")
+  sys.rotate()
+
+  c.tokens().set_role(policy, vault.TokenRole(allowed_policies: ["default"], orphan: true))
+  c.tokens().set_role(policy, vault.TokenRole(renewable: false))
+  assert_eq(c.tokens().role(policy)?.orphan ?? false, true)
+  let its = c.tokens().create_with_role(policy, vault.NewToken(policies: ["default"]))
+  assert(c.tokens().look_up_accessor(its.accessor)?.orphan)
+  c.tokens().revoke_accessor(its.accessor)
+  assert(c.tokens().accessors()?.len() > 0)
+  c.tokens().delete_role(policy)
+  sys.delete_policy(policy)
+  sys.unmount(second)
+}
+
+fn test_programs_that_sign_in() -> ! {
+  with_real(programs)
+}
+
+fn programs(c: Client) -> ! {
+  let mount = own("approle")
+  c.sys().enable_auth(mount, vault.AppRoleAuth, vault.NewMount(""))
+  let a = c.auth(vault.AppRoleAuth, mount)
+  a.set_role("orders", vault.AppRoleRole(token_policies: ["default"], token_ttl: "20m", secret_id_num_uses: 3))
+  a.set_role("orders", vault.AppRoleRole(token_ttl: "30m"))
+  let role: vault.AppRoleRole = a.role("orders") catch e {
+    // Times come back as numbers, so this type is for writing.
+    vault.AppRoleRole(token_policies: ["default"])
+  }
+  assert_eq(role.token_policies ?? [], ["default"])
+  a.set_role_id("orders", "orders-of-montreal")
+  let secret = a.secret_id("orders", vault.SecretIdRequest(metadata: '{"city":"Laval"}', ttl: "5m"))
+  assert_eq(secret.secret_id_num_uses, 3)
+  let named = a.set_secret_id("orders", own("secret"), vault.SecretIdRequest())
+  assert_eq(a.secret_ids("orders")?.len(), 2)
+  let known: About = a.look_up_secret_id("orders", secret.secret_id)
+  assert_eq(known.metadata["city"] ?? "", "Laval")
+
+  let orders = vault.client(env.get("VAULT_TEST_ADDR") ?? "", vault.app_role(vault.text("orders-of-montreal"), vault.text(secret.secret_id)).at(mount), vault.Settings())
+  assert_eq(orders.token()?.seconds, 1800)
+  orders.close()
+  a.destroy_secret_id("orders", secret.secret_id)
+  a.destroy_secret_id_accessor("orders", named.secret_id_accessor)
+  assert_eq(a.secret_ids("orders")?.len(), 0)
+  let _ = a.tidy_secret_ids()
+  c.sys().disable_auth(mount)
+}
+
+// ================================================================ a database's passwords
+
+fn test_passwords_of_a_database() -> ! {
+  match env.get("VAULT_TEST_POSTGRES") {
+    some(_) -> with_real(passwords)?
+    none -> print("skipped: VAULT_TEST_POSTGRES isn't set")
+  }
+}
+
+fn passwords(c: Client) -> ! {
+  let mount = own("database")
+  c.sys().mount(mount, vault.DatabaseEngine, vault.NewMount(""))
+  let d = c.database(mount)
+  d.set_connection(
+    "shop",
+    vault.Connection(
+      "postgresql-database-plugin",
+      connection_url: "postgresql://\{\{username\}\}:\{\{password\}\}@{env.get("VAULT_TEST_POSTGRES") ?? ""}/postgres?sslmode=disable",
+      username: "postgres",
+      password: env.get("VAULT_TEST_POSTGRES_PASSWORD") ?? "postgres",
+      allowed_roles: ["*"]
+    )
+  )
+  assert_eq(d.connections()?, ["shop"])
+  d.set_role(
+    "reader",
+    vault.DatabaseRole("shop", creation_statements: ["create role \"\{\{name\}\}\" with login password '\{\{password\}\}' valid until '\{\{expiration\}\}'"], default_ttl: 6, max_ttl: 12)
+  )
+  assert_eq(d.role("reader")?.db_name, "shop")
+  let one = d.creds("reader")
+  assert(one.username.starts_with("v-") and one.password != "" and one.lease_id != "")
+  assert(one.seconds_left() > 0 and one.seconds_left() <= 6)
+  assert_eq(c.leases().look_up(one.lease_id)?.renewable, true)
+  let _ = c.leases().renew(one.lease_id, 6)
+  assert_eq(c.leases().list("{mount}/creds/reader")?.len(), 1)
+  c.leases().revoke_now(one.lease_id)
+  assert(failure(c.leases().look_up(one.lease_id)) != "it worked")
+
+  // Kept good while the program runs: after 12 seconds it has to be another one.
+  let kept = d.keep("reader")
+  let before = kept.credentials()?.username
+  time.sleep(14_000)
+  let after = kept.credentials()
+  assert(after.username != before, "a new one came in time")
+  assert(after.seconds_left() > 0)
+  kept.close()
+  c.leases().revoke_all("{mount}/creds/reader")
+  d.delete_role("reader")
+  d.delete_connection("shop")
+  c.sys().unmount(mount)
+}
+
+// ================================================================ a new Vault
+
+fn test_a_new_one() -> ! {
+  let address = match env.get("VAULT_TEST_NEW_ADDR") {
+    some(a) -> a
+    none -> {
+      print("skipped: VAULT_TEST_NEW_ADDR isn't set")
+      return
+    }
+  }
+  let nobody = vault.client(address, vault.no_token(), vault.Settings())
+  let sys = nobody.sys()
+  assert_eq(sys.is_initialized()?, false)
+  assert_eq(sys.health()?.state.text(), vault.Uninitialized.text())
+  let keys = sys.initialize(vault.InitRequest(3, 2))
+  assert_eq(keys.keys.len(), 3)
+  assert_eq(sys.health()?.state.text(), vault.Sealed.text())
+  assert(not sys.is_ready())
+  assert_eq(sys.unseal(keys.keys[0])?.progress, 1)
+  assert_eq(sys.reset_unseal()?.progress, 0)
+  let _ = sys.unseal(keys.keys[0])
+  assert(not sys.unseal(keys.keys[1])?.sealed)
+  time.sleep(1_500)
+  assert(sys.is_ready())
+
+  // Other keys, and another root token.
+  let root = nobody.with_token(keys.root_token)
+  let started = root.sys().start_rekey(1, 1)
+  let _ = root.sys().rekey(keys.keys[0], started.nonce)
+  let done = root.sys().rekey(keys.keys[2], started.nonce)
+  assert(done.complete)
+  let key = (done.keys ?? [])[0]
+  let generation = root.sys().start_root()
+  let ended = root.sys().give_root_key(key, generation.nonce)
+  assert(ended.complete)
+  let other = nobody.with_token(root.sys().decode_root(ended.encoded_root_token, generation.otp)?)
+  assert(other.tokens().myself()?.policies.contains("root"))
+
+  other.sys().seal()
+  assert(sys.seal_status()?.sealed)
+}

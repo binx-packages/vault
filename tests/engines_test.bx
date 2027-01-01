@@ -80,9 +80,35 @@ fn test_an_authority() -> ! {
 
   pki.set_role("web", vault.PkiRole(allowed_domains: ["example.qc.ca"], key_type: vault.EcKey))
   assert_eq(pretend.last(), 'POST pki/roles/web {"allowed_domains":["example.qc.ca"],"key_type":"ec"}')
+  // `set_role` with only a time left the rest empty: this one leaves it as it is.
+  pki.change_role("web", vault.PkiRole(max_ttl: "48h"))
+  assert_eq(pretend.last(), 'PATCH pki/roles/web {"max_ttl":"48h"}')
+  assert_eq(pretend.last_header("Content-Type"), "application/merge-patch+json")
   assert(pki.role("web")?.allow_localhost ?? false)
   assert_eq(pki.roles()?, ["a"])
   pki.delete_role("web")
+}
+
+// What a real Vault 2.2 answered, where the package failed.
+fn test_answers_of_a_real_one() -> ! {
+  let c = pretend.knows({
+    "GET pki/roles/shop": '{"data":{"allowed_domains":["example.qc.ca"],"max_ttl":172800,"ttl":0,"key_bits":256}}',
+    "GET pki/roles/odd": '{"data":{"max_ttl":true}}',
+    "POST identity/entity/name/marie": '{"data":null}',
+    "POST pki/root/generate/internal": '{"data":{"certificate":"PEM"}}'
+  })
+  // It takes "48h" and gives a number of seconds.
+  let role = c.pki("pki").role("shop")
+  assert_eq(role.max_ttl ?? "", "172800")
+  assert_eq(role.key_bits ?? 0, 256)
+  let _ = pretend.failure(c.pki("pki").role("odd"))
+
+  // An entity that was there already.
+  assert_eq(c.identity().set_entity("marie", vault.Entity())?, "")
+
+  // It refuses an empty name for the authority.
+  let _ = c.pki("pki").generate_root(vault.Internal, vault.NewAuthority("Laval"))?
+  assert(not pretend.last().contains("issuer_name") and not pretend.last().contains("key_name"), pretend.last())
 }
 
 fn authority(s: http.Sent, made: String) -> http.Response! {

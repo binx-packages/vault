@@ -367,7 +367,7 @@ print("{now.username}, for {now.seconds_left()} seconds")
 
 The lease is renewed after two thirds of its life. When Vault gives no more time, a new secret comes while the old one still works, and `keep_and_tell` calls your function with it: time to open new connections. When the token of the client is replaced, its secrets are too, because Vault takes them back with the token. What has ended is never given: when Vault can't be reached and the last password is over, `credentials()` fails.
 
-`client.leases()` is for the rest: `look_up(id)`, `renew(id, seconds)`, `revoke(id)`, `revoke_now(id)`, `revoke_all(prefix)`, `forget_all(prefix)`, `list(prefix)`, `tidy()`.
+`client.leases()` is for the rest: `look_up(id)`, `renew(id, seconds)`, `revoke(id)`, `revoke_now(id)`, `revoke_all(prefix)`, `forget_all(prefix)`, `list(prefix)`, `tidy()`. After `revoke`, Vault takes the lease back a moment later; `revoke_now` answers when it's done.
 
 ## Transit
 
@@ -414,7 +414,8 @@ print("{one.serial_number}, for {one.seconds_left()} seconds")
 | `sign(role, csr, request)`, `sign_as_it_is(role, csr, ttl)` | For a key that stays with you. The second takes everything from the request: only for who you trust entirely. |
 | `revoke(serial)`, `revoke_with_key(certificate, key)` | |
 | `certificates()`, `certificate(serial)`, `revoked()` | `certificate` gives a `vault.CertificateInfo`, with `is_revoked()`. |
-| `set_role(name, vault.PkiRole(...))`, `role`, `roles`, `delete_role` | |
+| `set_role(name, vault.PkiRole(...))`, `role`, `roles`, `delete_role` | `set_role` writes the whole role: what you leave out goes back to Vault's own. |
+| `change_role(name, vault.PkiRole(max_ttl: "48h"))` | Changes only what you say. The policy has to allow `patch`. |
 | `generate_root(vault.Internal, vault.NewAuthority(...))`, `generate_intermediate`, `sign_intermediate`, `set_signed`, `import_authority` | Authorities. `vault.Shown` gives the key, once. |
 | `authority_pem()`, `chain_pem()`, `issuers()`, `issuer(name)`, `set_issuer`, `delete_issuer` | |
 | `urls()`, `set_urls(vault.AuthorityUrls(...))`, `rotate_crl()`, `crl_pem()`, `tidy()` | |
@@ -496,7 +497,8 @@ Opening is never tried again by itself: when the answer is lost on the way, the 
 | `policies(vault.Acl)`, `policy(name)`, `set_policy(name, text)`, `delete_policy`, `policy_of(kind, name)`, `set_policy_of(kind, name, vault.NewPolicy(...))` | |
 | `capabilities(path)`, `capabilities_of_token(token, path)` | A list of `vault.Capability`. |
 | `audits()`, `enable_audit(path, vault.NewAudit(vault.FileAudit, options: {"file_path": "/var/log/vault.log"}))`, `disable_audit`, `audit_hash(path, text)` | |
-| `rotate()`, `start_rekey`, `rekey`, `rekey_status`, `stop_rekey` | |
+| `move_mount_within(from, to, ms)` | Vault moves a mount after it has answered: both wait until it's done, `move_mount` a minute at most. |
+| `rotate()`, `start_rekey`, `rekey`, `rekey_status`, `stop_rekey` | Since version 2, Vault wants a token for these. |
 | `start_root`, `give_root_key`, `root_generation`, `stop_root`, `decode_root` | A new root token. |
 | `set_rate_limit(name, vault.RateLimit(100.0))`, `rate_limit`, `rate_limits`, `delete_rate_limit` | |
 | `namespaces()`, `create_namespace(path, texts)`, `delete_namespace` | |

@@ -8,6 +8,7 @@ import calls.request.{Request}
 import core.kinds.{AuditKind, AuthMethod, Capability, Engine, HashName, Method, PolicyKind, State}
 import core.names
 import secrets.engine.{Shelf}
+import time
 
 // How a server is doing.
 type Health {
@@ -351,9 +352,36 @@ type Sys {
     self.client.request(kinds.Get, "sys/mounts/{names.several("the mount", path)?}/tune").read()
   }
 
-  // Moves a mount to another path.
+  // Moves a mount to another path. Vault does it after it has answered: this waits until
+  // it's there, a minute at most.
   fn move_mount(self, from: String, to: String) -> ! {
-    let _ = self.client.request(kinds.Post, "sys/remount").open_json(Remount(from, to)).send()
+    self.move_mount_within(from, to, 60_000)
+  }
+
+  // The same, and for how long to wait. `Unavailable`: it isn't there yet, and goes on.
+  fn move_mount_within(self, from: String, to: String, ms: Int) -> ! {
+    let a = self.client.request(kinds.Post, "sys/remount").open_json(Remount(from, to)).send()
+    if a.body == "" {
+      return  // an older Vault, which had moved it when it answered
+    }
+    let m: Migration = a.read()
+    let path = "sys/remount/status/{names.one("the move", m.migration_id)?}"
+    let end = time.now_ms() + ms
+    var pause = 20
+    while true {
+      let now: MigrationNow = self.client.request(kinds.Get, path).read()
+      match now.migration_info.status {
+        "success" -> return
+        "failure" -> return Failed("vault: {from} couldn't be moved to {to}: the server's log says why")
+        _ -> {}
+      }
+      let left = end - time.now_ms()
+      if left <= 0 {
+        return Unavailable("vault: {from} isn't at {to} after {ms} ms: the server goes on with it")
+      }
+      time.sleep(pause < left ? pause : left)
+      pause = pause < 500 ? pause * 2 : 1_000
+    }
   }
 
   // ================================================================ ways to sign in
@@ -467,23 +495,28 @@ type Sys {
 
   // ================================================================ keys and root
 
+  /*
+    These go with the client's token: since Vault 2, it asks for one, unless its own
+    settings say otherwise. `vault.no_token()` makes a client that has none.
+  */
+
   // Changes the unseal keys: `start_rekey`, then `rekey` with the old ones.
   fn start_rekey(self, shares: Int, threshold: Int) -> RekeyStatus! {
     let body = RekeyBody(shares, threshold)
-    self.client.without_token().request(kinds.Post, "sys/rekey/init").json(body).tries(1).read_whole()
+    self.client.request(kinds.Post, "sys/rekey/init").json(body).tries(1).read_whole()
   }
 
   fn rekey(self, key: String, nonce: String) -> RekeyStatus! {
-    let r = self.client.without_token().request(kinds.Post, "sys/rekey/update")
+    let r = self.client.request(kinds.Post, "sys/rekey/update")
     r.json(KeyAndNonce(key, nonce)).tries(1).read_whole()
   }
 
   fn rekey_status(self) -> RekeyStatus! {
-    self.client.without_token().request(kinds.Get, "sys/rekey/init").read_whole()
+    self.client.request(kinds.Get, "sys/rekey/init").read_whole()
   }
 
   fn stop_rekey(self) -> ! {
-    let _ = self.client.without_token().request(kinds.Delete, "sys/rekey/init").send()
+    let _ = self.client.request(kinds.Delete, "sys/rekey/init").send()
   }
 
   // A new encryption key for what's written from now on.
@@ -492,26 +525,28 @@ type Sys {
   }
 
   fn root_generation(self) -> RootGeneration! {
-    self.client.without_token().request(kinds.Get, "sys/generate-root/attempt").read_whole()
+    self.client.request(kinds.Get, "sys/generate-root/attempt").read_whole()
   }
 
   // Begins a new root token, for when nobody has one. `otp` of the answer decodes it.
   fn start_root(self) -> RootGeneration! {
-    self.client.without_token().request(kinds.Post, "sys/generate-root/attempt").open_json(Empty()).tries(1).read_whole()
+    self.client.request(kinds.Post, "sys/generate-root/attempt").open_json(Empty()).tries(1).read_whole()
   }
 
   fn give_root_key(self, key: String, nonce: String) -> RootGeneration! {
-    let r = self.client.without_token().request(kinds.Post, "sys/generate-root/update")
+    let r = self.client.request(kinds.Post, "sys/generate-root/update")
     r.json(KeyAndNonce(key, nonce)).tries(1).read_whole()
   }
 
   fn stop_root(self) -> ! {
-    let _ = self.client.without_token().request(kinds.Delete, "sys/generate-root/attempt").send()
+    let _ = self.client.request(kinds.Delete, "sys/generate-root/attempt").send()
   }
 
   // The root token that came, with the code that `start_root` gave.
   fn decode_root(self, encoded: String, otp: String) -> String! {
-    let bytes = base64.decode(encoded) ?? "".to_bytes()
+    // (Vault writes it without the "=" at the end.)
+    let whole = encoded + "=".repeat((4 - encoded.len() % 4) % 4)
+    let bytes = base64.decode(whole) ?? "".to_bytes()
     var out: List[Byte] = []
     if bytes.len() == otp.len() {
       for i in 0..bytes.len() {
@@ -664,6 +699,19 @@ private type UnsealBody {
   key: String
   reset: Bool
   migrate: Bool
+}
+
+// What moving a mount is known by, and how far it is.
+private type Migration {
+  migration_id: String = ""
+}
+
+private type MigrationInfo {
+  status: String = ""
+}
+
+private type MigrationNow {
+  migration_info: MigrationInfo = MigrationInfo()
 }
 
 private type Remount {
